@@ -1,0 +1,1391 @@
+diff --git a/apps/cli/src/profile-boot.ts b/apps/cli/src/profile-boot.ts
+index 2b1977de..bab7517e 100644
+--- a/apps/cli/src/profile-boot.ts
++++ b/apps/cli/src/profile-boot.ts
+@@ -289,6 +289,7 @@ export async function runProfile(options: RunProfileOptions): Promise<{ ctx: Con
+   const disposeProxy = await installProxyFromEnvironment(
+     options.environment,
+     (message) => { process.stderr.write(`${NAME}: ${message}\n`) },
++    { scopedSocks5: true },
+   )
+ 
+   const app: { current?: Context } = {}
+diff --git a/apps/cli/tests/resolved-profile-boot.spec.ts b/apps/cli/tests/resolved-profile-boot.spec.ts
+index b8415fb9..17801da3 100644
+--- a/apps/cli/tests/resolved-profile-boot.spec.ts
++++ b/apps/cli/tests/resolved-profile-boot.spec.ts
+@@ -141,7 +141,7 @@ describe('runProfile with an application-owned profile', () => {
+         environment, profile: 'desktop', resolvedProfile: runtime,
+         patchFiles: [overlay], args: ['--port', '0', '--no-open'],
+       })
+-      expect(installProxyFromEnvironment).toHaveBeenCalledWith(environment, expect.any(Function))
++      expect(installProxyFromEnvironment).toHaveBeenCalledWith(environment, expect.any(Function), { scopedSocks5: true })
+       const resolution = vi.mocked(createRuntimeResolution).mock.settledResults
+         .find(result => result.type === 'fulfilled')?.value
+       expect(resolution?.profileDir).toBe(home)
+diff --git a/packages/client/ui-settings-models/src/client/CustomProviderCard.tsx b/packages/client/ui-settings-models/src/client/CustomProviderCard.tsx
+index efa93e28..8ccfed64 100644
+--- a/packages/client/ui-settings-models/src/client/CustomProviderCard.tsx
++++ b/packages/client/ui-settings-models/src/client/CustomProviderCard.tsx
+@@ -37,6 +37,9 @@ import { validateReasoningEfforts } from './ModelReasoningEfforts.tsx'
+ import { deriveKeyRef } from './store.ts'
+ import { protocolLabel } from './protocol-label.ts'
+ import { protocolNeedsKey, protocolReasoningLevels } from './protocol-rules.ts'
++import { ProviderNetworkEditor } from './ProviderNetworkEditor.tsx'
++import type { ProviderNetworkMode } from './ProviderNetworkEditor.tsx'
++import { SOCKS5_PROTOCOLS, socks5ProxyFailure } from './provider-network.ts'
+ import type { ModelsOperations } from './operations.ts'
+ import type { en, ModelsKey } from './locales.ts'
+ import styles from './ModelsSection.module.css'
+@@ -116,6 +119,8 @@ export function CustomProviderCard(props: CustomProviderCardProps): ReactNode {
+   const [baseURL, setBaseURL] = useState('')
+   const [protocol, setProtocol] = useState(protocols[0] ?? '')
+   const [keyDraft, setKeyDraft] = useState('')
++  const [networkMode, setNetworkMode] = useState<ProviderNetworkMode>('')
++  const [socks5Proxy, setSocks5Proxy] = useState('')
+   const [models, setModels] = useState<readonly ModelDraft[]>([])
+   const [busy, setBusy] = useState(false)
+   const [listBusy, setListBusy] = useState(false)
+@@ -127,6 +132,7 @@ export function CustomProviderCard(props: CustomProviderCardProps): ReactNode {
+    * the credential alone.
+    */
+   const [committed, setCommitted] = useState(false)
++  const [openedRevision, setOpenedRevision] = useState(openedAt)
+   const disabled = props.readOnly || busy
+   /** Everything but the key stops being editable once the provider exists. */
+   const profileDisabled = disabled || committed
+@@ -145,16 +151,19 @@ export function CustomProviderCard(props: CustomProviderCardProps): ReactNode {
+   // A blank key is a legal choice only where the protocol can authenticate without one.
+   const keyMissing = protocolNeedsKey(protocol) && keyDraft.trim().length === 0
+   const keyFailure = keyMissing ? 'keyRequired' as const : apiKeyFailure(keyDraft)
++  // Validate the provider field only in SOCKS5 mode; default stores no proxy field.
++  const socks5Failure = networkMode === 'socks5' ? socks5ProxyFailure(socks5Proxy, true) : undefined
++  const socks5Unsupported = networkMode === 'socks5' && !SOCKS5_PROTOCOLS.has(protocol)
+   // The typed key with paste whitespace removed. A blank field yields an empty
+   // string, which the create path reads as "no key supplied" — a route may
+   // legitimately authenticate through the provider's own ambient discovery.
+   const keyValue = keyDraft.trim()
+   const ready = route.length > 0 && !routeInvalid && !routeTaken
+     && normalizedBaseURL.length > 0 && !baseUrlInvalid && models.length > 0 && modelFailure === undefined
+-    && keyFailure === undefined
++    && keyFailure === undefined && socks5Failure === undefined && !socks5Unsupported && networkMode !== ''
+   // The one blocked gate worth a line under the form. A satisfied card says
+   // nothing at all rather than printing an empty paragraph.
+-  const hint = failure !== undefined || ready
++  const hint = failure !== undefined || ready || networkMode === ''
+     // The key field prints its own failure directly beneath itself, so a card
+     // blocked only by the key stays silent here rather than answering with the
+     // next unmet gate — which is satisfied, and reads as a second, false fault.
+@@ -184,6 +193,7 @@ export function CustomProviderCard(props: CustomProviderCardProps): ReactNode {
+         ...storesKey ? { apiKeyEnv: keyRef } : {},
+         api: protocol,
+         baseURL: normalizedBaseURL,
++        ...networkMode === 'socks5' ? { socks5Proxy: socks5Proxy.trim() } : {},
+         models: models.map(model => ({ ...model })),
+       }
+       // `taken` is a snapshot too, so the id check alone cannot see a route
+@@ -192,11 +202,12 @@ export function CustomProviderCard(props: CustomProviderCardProps): ReactNode {
+       const written = await operations.writeSettings(
+         NS,
+         [{ op: 'set', path: ['providers', route], value: profile as JsonValue }],
+-        openedAt,
++        openedRevision,
+       )
+       if (written.kind !== 'written') {
+         return written.kind === 'conflict' ? t('conflict') : written.message
+       }
++      setOpenedRevision(written.view.revision)
+       // The provider now exists. A retry after the key write below fails must
+       // not re-run this mutate: the revision it holds is the one this write
+       // just superseded, so the Host would answer `settings-conflict` and the
+@@ -212,6 +223,17 @@ export function CustomProviderCard(props: CustomProviderCardProps): ReactNode {
+     return undefined
+   }
+ 
++  /**
++   * Both network choices use the original unsaved-draft discovery. The card
++   * never saves a provider or a credential for an interrogation.
++   */
++  const saveForProbe = async (): Promise<{ message: string } | { provider: string } | undefined> => {
++    if (networkMode === '') return { message: t('providerNetworkChoose') }
++    if (socks5Failure !== undefined) return { message: t(socks5Failure) }
++    if (socks5Unsupported) return { message: t('socks5ProxyProtocolUnsupported') }
++    return undefined
++  }
++
+   const create = async (): Promise<void> => {
+     setBusy(true)
+     setFailure(undefined)
+@@ -272,6 +294,20 @@ export function CustomProviderCard(props: CustomProviderCardProps): ReactNode {
+         />
+       </div>
+       {baseUrlInvalid ? <p className={styles['error']}>{t('customBaseUrlInvalid')}</p> : null}
++      <span className={styles['fieldLabel']}>{t('providerNetwork')}</span>
++      <ProviderNetworkEditor
++        mode={networkMode}
++        value={socks5Proxy}
++        disabled={profileDisabled}
++        t={t}
++        onChange={(mode, value) => {
++          setNetworkMode(mode)
++          setSocks5Proxy(value)
++        }}
++      />
++      {socks5Unsupported
++        ? <p className={styles['error']}>{t('socks5ProxyProtocolUnsupported')}</p>
++        : null}
+       <div className={styles['field']}>
+         <span className={styles['fieldLabel']}>{t('customApi')}</span>
+         <select
+@@ -312,11 +348,16 @@ export function CustomProviderCard(props: CustomProviderCardProps): ReactNode {
+           settingsNs: NS,
+           baseURL: normalizedBaseURL,
+           api: protocol,
++          ...networkMode === 'socks5' ? { socks5Proxy: socks5Proxy.trim() } : {},
+           ...keyValue.length === 0 ? {} : { apiKey: keyValue },
+         }}
++        saveBeforeProbe={saveForProbe}
+         probeBlocked={baseUrlInvalid
+           ? 'customBaseUrlInvalid'
+-          : keyFailure === 'keyBlank' ? 'keyBlankNew' : keyFailure}
++          : networkMode === '' ? 'providerNetworkChoose'
++            : socks5Unsupported ? 'socks5ProxyProtocolUnsupported'
++              : socks5Failure !== undefined ? socks5Failure
++                : keyFailure === 'keyBlank' ? 'keyBlankNew' : keyFailure}
+         operations={operations}
+         t={t}
+         disabled={profileDisabled}
+diff --git a/packages/client/ui-settings-models/src/client/ModelListEditor.tsx b/packages/client/ui-settings-models/src/client/ModelListEditor.tsx
+index 11e5a52d..ac94eee6 100644
+--- a/packages/client/ui-settings-models/src/client/ModelListEditor.tsx
++++ b/packages/client/ui-settings-models/src/client/ModelListEditor.tsx
+@@ -65,6 +65,8 @@ export interface ProbeTarget {
+   api?: string
+   /** Key typed into the form and not yet stored, when there is one. */
+   apiKey?: string
++  /** One-shot SOCKS5 endpoint when the draft cannot use a stored route. */
++  socks5Proxy?: string
+ }
+ 
+ /** Props of {@link ModelListEditor}. */
+@@ -98,6 +100,8 @@ export interface ModelListEditorProps {
+    * told what the field already says.
+    */
+   probeBlocked?: keyof typeof en | undefined
++  /** Persist the own endpoint/network fields before addressing the saved route. */
++  saveBeforeProbe?: () => Promise<{ message: string } | { provider: string } | undefined>
+   /** The Host operations whose interrogation answers the fetch action. */
+   operations: ModelsOperations
+   /** Section copy. */
+@@ -212,11 +216,21 @@ export function ModelListEditor(props: ModelListEditorProps): ReactNode {
+     setBusy(true)
+     setFailure(undefined)
+     try {
++      const saved = await props.saveBeforeProbe?.()
++      const networkSaved = saved !== undefined && 'provider' in saved
++      if (saved !== undefined && 'message' in saved) {
++        setFailure(saved.message)
++        return
++      }
++      const provider = saved !== undefined && 'provider' in saved ? saved.provider : probe.provider
+       const answer = await operations.discoverModels(probe.settingsNs, {
+-        ...probe.provider === undefined ? {} : { provider: probe.provider },
+-        ...probe.baseURL === undefined || probe.baseURL.length === 0 ? {} : { baseURL: probe.baseURL },
+-        ...probe.api === undefined ? {} : { api: probe.api },
+-        ...probe.apiKey === undefined ? {} : { apiKey: probe.apiKey },
++        ...provider === undefined ? {} : { provider },
++        ...networkSaved ? {} : {
++          ...probe.baseURL === undefined || probe.baseURL.length === 0 ? {} : { baseURL: probe.baseURL },
++          ...probe.api === undefined ? {} : { api: probe.api },
++          ...probe.socks5Proxy === undefined ? {} : { socks5Proxy: probe.socks5Proxy },
++        },
++        ...networkSaved ? {} : probe.apiKey === undefined ? {} : { apiKey: probe.apiKey },
+       })
+       if (answer.kind === 'refused') {
+         setFailure(answer.message)
+diff --git a/packages/client/ui-settings-models/src/client/ProviderEditor.tsx b/packages/client/ui-settings-models/src/client/ProviderEditor.tsx
+index 6dc2fb3b..f6eef247 100644
+--- a/packages/client/ui-settings-models/src/client/ProviderEditor.tsx
++++ b/packages/client/ui-settings-models/src/client/ProviderEditor.tsx
+@@ -25,6 +25,9 @@ import { useEffect, useMemo, useState } from 'react'
+ import type { ReactNode } from 'react'
+ import type { CredentialInfo, LlmNativeAuth, SettingsNamespaceView, SettingsPathOpView } from '@deepseek-ai/dsh-api-remotes/client'
+ import type { JsonValue } from '@deepseek-ai/dsh-util-values'
++import { ProviderNetworkEditor } from './ProviderNetworkEditor.tsx'
++import type { ProviderNetworkMode } from './ProviderNetworkEditor.tsx'
++import { isHttpEndpoint, SOCKS5_PROTOCOLS, socks5ProxyFailure } from './provider-network.ts'
+ import { Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
+ import {
+   DeepSeekModelsEditor, modelDrafts, validateDeepSeekModels,
+@@ -199,6 +202,12 @@ export function ProviderEditor(props: ProviderEditorProps): ReactNode {
+     const { mode } = retryPolicyDefaults(schema, node, schema.getPath(namespace.base, path))
+     return { ...loaded, retryPolicy: { ...policy, mode } }
+   })
++  const initialNetworkValue = typeof draft['socks5Proxy'] === 'string' && draft['socks5Proxy'].trim().length > 0
++    ? draft['socks5Proxy'] : undefined
++  const [networkMode, setNetworkMode] = useState<ProviderNetworkMode>(
++    () => initialNetworkValue === undefined ? 'default' : 'socks5',
++  )
++  const [socks5ProxyDraft, setSocks5ProxyDraft] = useState(() => initialNetworkValue ?? '')
+   // Undefined is untouched; strings hold new input and a reference stages removal.
+   const [keyDraft, setKeyDraft] = useState<string | { readonly ref: string; readonly removed?: true }>()
+   const keyText = typeof keyDraft === 'string' ? keyDraft : ''
+@@ -296,6 +305,18 @@ export function ProviderEditor(props: ProviderEditorProps): ReactNode {
+   const shownKeyFailure = credentialRequiredFailure ?? keyFailure
+   // An edited-but-unsaved endpoint, and a key typed but not yet stored.
+   const probeBaseURL = stringAt(draft, 'baseURL') ?? stringAt(fallback, 'baseURL')
++  const networkSupported = layout === 'pi-ai'
++    && schema.nodeAtPath(root, [...settingsPath, 'socks5Proxy']) !== undefined
++    && (props.declared === true || (probeApi !== undefined && SOCKS5_PROTOCOLS.has(probeApi)))
++  const networkInvalid = networkSupported && networkMode === 'socks5' ? socks5ProxyFailure(socks5ProxyDraft, true) : undefined
++  const networkUnsupported = networkMode === 'socks5' && probeApi !== undefined && !SOCKS5_PROTOCOLS.has(probeApi)
++  const storedNetworkMode = stringAt(committedOriginal, 'socks5Proxy') === undefined ? 'default' : 'socks5'
++  const storedNetworkValue = stringAt(committedOriginal, 'socks5Proxy') ?? ''
++  const networkNeedsSave = networkSupported
++    && (networkMode !== storedNetworkMode
++      || networkMode === 'socks5' && socks5ProxyDraft.trim() !== storedNetworkValue)
++  const probeNeedsSave = networkNeedsSave
++    || (stringAt(draft, 'baseURL') ?? '') !== (stringAt(committedOriginal, 'baseURL') ?? '')
+   const probe = {
+     settingsNs: namespace.ns,
+     // Naming the route lets an adapter that already describes it answer from
+@@ -322,12 +343,15 @@ export function ProviderEditor(props: ProviderEditorProps): ReactNode {
+       && stringAt(schema.getPath(namespace.base, settingsPath), 'apiKeyEnv') === undefined && keyValue.length > 0
+       ? schema.setPath(profileDraft, ['apiKeyEnv'], keyRef)
+       : profileDraft
++    const networkDraft = !networkSupported ? next
++      : networkMode === 'default' ? schema.deletePath(next, ['socks5Proxy'])
++        : schema.setPath(next, ['socks5Proxy'], socks5ProxyDraft.trim())
+     if (props.credentialOnly !== true) {
+       // The same checker gates the submit button, so a card cannot reach this
+       // with a bad row; it stays because the schema check below would refuse
+       // the write with a message naming a path instead of the row, and because
+       // nothing but this function decides what is written.
+-      const failure = validateModels(schema.getPath(next, ['models']))
++      const failure = validateModels(schema.getPath(networkDraft, ['models']))
+       /* v8 ignore next 3 -- unreachable from the card: the same failure disables submit */
+       if (failure !== undefined) {
+         return `${t('model')} ${String(failure.index + 1)}: ${t(failure.key)}`
+@@ -335,18 +359,18 @@ export function ProviderEditor(props: ProviderEditorProps): ReactNode {
+     }
+     /* v8 ignore next -- apply is only reachable from the rendered card, which required a resolved node */
+     if (props.credentialOnly !== true && node !== undefined && settingsPath.length === 0) {
+-      const sectionError = schema.validate(node, next)
++      const sectionError = schema.validate(node, networkDraft)
+       if (sectionError !== undefined) return sectionError
+     }
+     const materializesNativeProfile = layout === 'pi-ai'
+       && fallback === undefined
+       && committedOriginal === undefined
+-      && Object.keys(next).length === 0
++      && Object.keys(networkDraft).length === 0
+     const ops: SettingsPathOpView[] = props.credentialOnly === true
+       ? []
+       : materializesNativeProfile
+         ? [{ op: 'set', path: [...settingsPath], value: {} }]
+-        : pathOps(settingsPath, committedOriginal, next)
++        : pathOps(settingsPath, committedOriginal, networkDraft)
+     if (keyRemoval !== undefined && keyRemoval.removed !== true) {
+       const removed = await operations.removeCredential(keyRemoval.ref)
+       if (removed !== undefined) return removed
+@@ -358,7 +382,7 @@ export function ProviderEditor(props: ProviderEditorProps): ReactNode {
+       if (written.kind !== 'written') return written.kind === 'conflict' ? t('conflict') : written.message
+       setCommittedOriginal(schema.getPath(written.view.user, settingsPath))
+       setExpectedRevision(written.view.revision)
+-      setDraft(next)
++      setDraft(networkDraft)
+     }
+     if (keyValue.length > 0) {
+       const stored = await operations.storeCredential(keyRef, keyValue)
+@@ -382,6 +406,52 @@ export function ProviderEditor(props: ProviderEditorProps): ReactNode {
+       setBusy(false)
+     }
+   }
++  const saveForProbe = async (): Promise<{ message: string } | { provider: string } | undefined> => {
++    if (layout === 'pi-ai' && !stringAt(draft, 'baseURL') && !stringAt(fallback, 'baseURL')) {
++      return { message: t('customNeedsBaseUrl') }
++    }
++    if (!probeNeedsSave) return { provider: props.provider }
++    const baseURL = stringAt(draft, 'baseURL')
++    if (baseURL !== undefined && !isHttpEndpoint(baseURL)) {
++      return { message: t('customBaseUrlInvalid') }
++    }
++    if (networkInvalid !== undefined) return { message: t(networkInvalid) }
++    if (networkUnsupported) return { message: t('socks5ProxyProtocolUnsupported') }
++    const ops: SettingsPathOpView[] = []
++    const committedBaseURL = stringAt(committedOriginal, 'baseURL')
++    if (baseURL !== undefined && baseURL !== committedBaseURL) {
++      ops.push({ op: 'set', path: [...settingsPath, 'baseURL'], value: baseURL })
++    } else if (baseURL === undefined && committedBaseURL !== undefined) {
++      ops.push({ op: 'unset', path: [...settingsPath, 'baseURL'] })
++    }
++    if (networkNeedsSave) {
++      ops.push(networkMode === 'socks5'
++        ? { op: 'set', path: [...settingsPath, 'socks5Proxy'], value: socks5ProxyDraft.trim() }
++        : { op: 'unset', path: [...settingsPath, 'socks5Proxy'] })
++    }
++    if (ops.length === 0) return { provider: props.provider }
++    setBusy(true)
++    setFailure(undefined)
++    try {
++      const written = await operations.writeSettings(namespace.ns, ops, expectedRevision)
++      if (written.kind !== 'written') {
++        const message = written.kind === 'conflict' ? t('conflict') : written.message
++        setFailure(message)
++        return { message }
++      }
++      const committed = isRecord(committedOriginal) ? committedOriginal : {}
++      const nextCommitted = schema.setPath({ ...committed }, ['baseURL'], baseURL)
++      setCommittedOriginal(networkNeedsSave
++        ? networkMode === 'socks5'
++          ? schema.setPath(nextCommitted, ['socks5Proxy'], socks5ProxyDraft.trim())
++          : schema.deletePath(nextCommitted, ['socks5Proxy'])
++        : nextCommitted)
++      setExpectedRevision(written.view.revision)
++      return { provider: props.provider }
++    } finally {
++      setBusy(false)
++    }
++  }
+ 
+   if (node === undefined) {
+     // A directory entry addressing a position its schema cannot resolve is a
+@@ -568,6 +638,26 @@ export function ProviderEditor(props: ProviderEditorProps): ReactNode {
+               />
+               {endpointHint === undefined ? null : <span id={`${props.provider}-endpoint-hint`} className={styles['advancedHint']}>{endpointHint}</span>}
+             </div>
++            {networkSupported
++              ? (
++                <div className={styles['field']}>
++                  <span className={styles['fieldLabel']}>{t('providerNetwork')}</span>
++                  <ProviderNetworkEditor
++                    mode={networkMode}
++                    value={socks5ProxyDraft}
++                    disabled={disabled}
++                    t={t}
++                    onChange={(mode, value) => {
++                      setNetworkMode(mode)
++                      setSocks5ProxyDraft(value)
++                    }}
++                  />
++                  {networkUnsupported && networkMode === 'socks5'
++                    ? <p className={styles['error']}>{t('socks5ProxyProtocolUnsupported')}</p>
++                    : null}
++                </div>
++              )
++              : null}
+             {/* The protocol sits beside the endpoint it describes, as it does
+                 on the create card. */}
+             {ownsIdentity
+@@ -590,6 +680,9 @@ export function ProviderEditor(props: ProviderEditorProps): ReactNode {
+                     {probeApi === undefined ? <option value="">{t('customApiUnset')}</option> : null}
+                     {protocols.map(choice => <option key={choice} value={choice}>{protocolLabel(t, choice)}</option>)}
+                   </select>
++                  {probeApi !== undefined && !SOCKS5_PROTOCOLS.has(probeApi)
++                    ? <p className={styles['advancedHint']}>{t('socks5ProxyProtocolUnsupported')}</p>
++                    : null}
+                 </div>
+               )
+               : null}
+@@ -627,12 +720,14 @@ export function ProviderEditor(props: ProviderEditorProps): ReactNode {
+               : (
+                 <ModelListEditor
+                   {...catalogProps}
+-                  catalogProvider={props.declared === true ? undefined : props.provider}
++                  {...props.declared === true ? {} : { catalogProvider: props.provider }}
+                   reasoningLevels={reasoning.levels}
+                   reasoningLevelsOnly={reasoning.levelsOnly}
+                   defaultInput={Array.isArray(defaultInput) ? defaultInput : undefined}
+                   probe={probe}
+-                  probeBlocked={keyRemoval !== undefined ? 'keyRemovePending' : shownKeyFailure}
++                  probeBlocked={networkInvalid ?? (networkUnsupported
++                    ? 'socks5ProxyProtocolUnsupported' : shownKeyFailure)}
++                  {...layout === 'pi-ai' ? { saveBeforeProbe: saveForProbe } : {}}
+                   operations={operations}
+                   onBusyChange={setListBusy}
+                 />
+@@ -659,7 +754,7 @@ export function ProviderEditor(props: ProviderEditorProps): ReactNode {
+         ? <p className={styles['advancedHint']}>{`${t('advancedHint')} (${namespace.ns})`}</p>
+         : curatedFields(layout)}
+       {failure !== undefined ? <p className={styles['error']}>{failure}</p> : null}
+-      {props.credentialOnly === true || modelFailure === undefined
++      {props.credentialOnly === true || modelFailure === undefined || settingsPath.length === 0
+         ? null
+         : (
+           <p className={styles['advancedHint']}>
+@@ -674,8 +769,9 @@ export function ProviderEditor(props: ProviderEditorProps): ReactNode {
+         t={t}
+         busy={busy}
+         submitDisabled={disabled || layout === 'unknown'
+-          || (props.credentialOnly !== true && modelFailure !== undefined)
++          || (props.credentialOnly !== true && modelFailure !== undefined && settingsPath.length > 0)
+           || retryFailure !== undefined
++          || networkInvalid !== undefined || networkUnsupported
+           || shownKeyFailure !== undefined
+           || (props.credentialRequired === true && keyValue.length === 0)}
+         submitLabelKey={props.submitLabelKey ?? 'apply'}
+diff --git a/packages/client/ui-settings-models/src/client/ProviderNetworkEditor.tsx b/packages/client/ui-settings-models/src/client/ProviderNetworkEditor.tsx
+new file mode 100644
+index 00000000..8f4d187e
+--- /dev/null
++++ b/packages/client/ui-settings-models/src/client/ProviderNetworkEditor.tsx
+@@ -0,0 +1,59 @@
++/** Network selection shared by the create and edit cards of a pi-ai provider. */
++import type { ReactNode } from 'react'
++import { socks5ProxyFailure } from './provider-network.ts'
++import type { en } from './locales.ts'
++import styles from './ModelsSection.module.css'
++
++/** A mode is independent of the text so choosing SOCKS5 before typing is a valid draft state. */
++export type ProviderNetworkMode = '' | 'default' | 'socks5'
++
++/** Controlled network fields for one provider. */
++export interface ProviderNetworkEditorProps {
++  mode: ProviderNetworkMode
++  value: string
++  disabled: boolean
++  t: (key: keyof typeof en) => string
++  onChange: (mode: ProviderNetworkMode, value: string) => void
++}
++
++/**
++ * Choose the Host's default network or an explicit SOCKS5 endpoint. The value
++ * is a provider field, never a change to the Host dispatcher or other routes.
++ * @returns the network controls for one provider.
++ */
++export function ProviderNetworkEditor(props: ProviderNetworkEditorProps): ReactNode {
++  const failure = props.mode === 'socks5' ? socks5ProxyFailure(props.value, true) : undefined
++  return (
++    <div className={styles['field']}>
++      <select
++        className={`${styles['input']} ${styles['selectInput']}`}
++        value={props.mode}
++        aria-label={props.t('providerNetwork')}
++        disabled={props.disabled}
++        onChange={(event) => {
++          const mode = event.target.value as ProviderNetworkMode
++          props.onChange(mode, mode === 'socks5' && props.value.length === 0 ? 'socks5://' : mode === 'default' ? '' : props.value)
++        }}
++      >
++        {props.mode === '' ? <option value="">{props.t('providerNetworkChoose')}</option> : null}
++        <option value="default">{props.t('providerNetworkDefault')}</option>
++        <option value="socks5">{props.t('providerNetworkSocks5')}</option>
++      </select>
++      {props.mode === 'default'
++        ? <p className={styles['advancedHint']}>{props.t('providerNetworkDefaultHint')}</p>
++        : props.mode === 'socks5' && (
++          <input
++            className={styles['input']}
++            type="text"
++            value={props.value}
++            placeholder={props.t('socks5ProxyPlaceholder')}
++            aria-label={props.t('socks5ProxyUrl')}
++            aria-invalid={failure !== undefined}
++            disabled={props.disabled}
++            onChange={(event) => { props.onChange('socks5', event.target.value) }}
++          />
++        )}
++      {failure === undefined ? null : <p className={styles['error']}>{props.t(failure)}</p>}
++    </div>
++  )
++}
+diff --git a/packages/client/ui-settings-models/src/client/locales.ts b/packages/client/ui-settings-models/src/client/locales.ts
+index 5dec1bda..cd330f8e 100644
+--- a/packages/client/ui-settings-models/src/client/locales.ts
++++ b/packages/client/ui-settings-models/src/client/locales.ts
+@@ -175,6 +175,18 @@ export const en = {
+   onboardingSave: 'Save and continue',
+   onboardingSaving: 'Saving…',
+   keyRequired: 'Enter an API key to continue.',
++  providerNetwork: 'Network connection',
++  providerNetworkChoose: 'Select a network connection',
++  providerNetworkDefault: 'Default network (do not use this provider\'s SOCKS5 proxy)',
++  providerNetworkDefaultHint: 'Uses the Host\'s normal network behavior, not necessarily a direct connection.',
++  socks5SaveProviderFirst: 'Save this provider before fetching its models with SOCKS5. Default network can fetch models from this unsaved draft.',
++  socks5SaveFailed: 'The provider configuration could not be saved. Models were not fetched.',
++  socks5DiscoveryFailed: 'The provider configuration was saved, but model discovery failed. Refresh the profile and retry.',
++  providerNetworkSocks5: 'SOCKS5 proxy',
++  socks5ProxyUrl: 'SOCKS5 URL',
++  socks5ProxyPlaceholder: 'socks5://host:port',
++  socks5ProxyInvalid: 'Enter a socks5://host:port URL with an explicit port. Credentials, paths, queries, and fragments are not supported.',
++  socks5ProxyProtocolUnsupported: 'Select a supported HTTP API protocol before saving a SOCKS5 proxy.',
+ }
+ 
+ /** The settings.models namespace key union. */
+@@ -355,6 +367,18 @@ export const zh: { [Key in keyof typeof en]: string } = {
+   onboardingSave: '保存并继续',
+   onboardingSaving: '保存中…',
+   keyRequired: '请输入 API 密钥后继续。',
++  providerNetwork: '网络连接',
++  providerNetworkChoose: '请选择网络连接方式',
++  providerNetworkDefault: '默认网络（不使用此供应商的 SOCKS5 代理）',
++  providerNetworkDefaultHint: '沿用 Host 的原有网络行为，不保证强制直连。',
++  socks5SaveProviderFirst: '使用 SOCKS5 时，请先保存此提供商，再获取模型。默认网络可从当前未保存草稿获取模型。',
++  socks5SaveFailed: '未能保存提供商配置，未获取模型。',
++  socks5DiscoveryFailed: '提供商配置已保存，但获取模型失败。请刷新配置后重试。',
++  providerNetworkSocks5: 'SOCKS5 代理',
++  socks5ProxyUrl: 'SOCKS5 地址',
++  socks5ProxyPlaceholder: 'socks5://host:port',
++  socks5ProxyInvalid: '请输入带显式端口的 socks5://host:port 地址；不支持用户名、密码、路径、查询参数或片段。',
++  socks5ProxyProtocolUnsupported: '请先选择受支持的 HTTP API 协议，再保存 SOCKS5 代理。',
+ }
+ 
+ /** Japanese copy, checked against the English keys. */
+@@ -532,6 +556,18 @@ export const ja = {
+   'onboardingSave': '保存して続ける',
+   'onboardingSaving': '保存中…',
+   'keyRequired': '続けるにはAPIキーを入力してください。',
++  providerNetwork: 'ネットワーク接続',
++  providerNetworkChoose: 'ネットワーク接続を選択してください',
++  providerNetworkDefault: 'デフォルトのネットワーク（このプロバイダーの SOCKS5 プロキシを使用しない）',
++  providerNetworkDefaultHint: 'Host の通常のネットワーク動作を使用します。直接接続が保証されるわけではありません。',
++  socks5SaveProviderFirst: 'SOCKS5 でモデルを取得する前に、このプロバイダーを保存してください。デフォルトネットワークでは未保存の下書きから取得できます。',
++  socks5SaveFailed: 'プロバイダー設定を保存できませんでした。モデルは取得されていません。',
++  socks5DiscoveryFailed: 'プロバイダー設定は保存されましたが、モデルの取得に失敗しました。設定を更新して再試行してください。',
++  providerNetworkSocks5: 'SOCKS5 プロキシ',
++  socks5ProxyUrl: 'SOCKS5 URL',
++  socks5ProxyPlaceholder: 'socks5://host:port',
++  socks5ProxyInvalid: '明示的なポートを含む socks5://host:port URL を入力してください。認証情報、パス、クエリ、フラグメントは使用できません。',
++  socks5ProxyProtocolUnsupported: 'SOCKS5 プロキシを保存する前に、サポートされている HTTP API プロトコルを選択してください。',
+ } satisfies Record<keyof typeof en, string>
+ 
+ /** Spanish dictionary, checked against the English keys. */
+@@ -709,6 +745,18 @@ export const es = {
+   onboardingSave: 'Guardar y continuar',
+   onboardingSaving: 'Guardando…',
+   keyRequired: 'Ingrese una clave API para continuar.',
++  providerNetwork: 'Conexión de red',
++  providerNetworkChoose: 'Seleccione una conexión de red',
++  providerNetworkDefault: 'Red predeterminada (no usar el proxy SOCKS5 de este proveedor)',
++  providerNetworkDefaultHint: 'Usa el comportamiento de red normal del Host, no necesariamente una conexión directa.',
++  socks5SaveProviderFirst: 'Guarde este proveedor antes de obtener modelos con SOCKS5. La red predeterminada permite obtener modelos desde este borrador sin guardar.',
++  socks5SaveFailed: 'No se pudo guardar la configuración del proveedor. No se obtuvieron los modelos.',
++  socks5DiscoveryFailed: 'Se guardó la configuración del proveedor, pero falló la detección de modelos. Actualice el perfil y vuelva a intentarlo.',
++  providerNetworkSocks5: 'Proxy SOCKS5',
++  socks5ProxyUrl: 'URL de SOCKS5',
++  socks5ProxyPlaceholder: 'socks5://host:port',
++  socks5ProxyInvalid: 'Introduzca una URL socks5://host:port con un puerto explícito. No se admiten credenciales, rutas, consultas ni fragmentos.',
++  socks5ProxyProtocolUnsupported: 'Seleccione un protocolo API HTTP compatible antes de guardar un proxy SOCKS5.',
+ } satisfies Record<keyof typeof en, string>
+ 
+ /** French dictionary, checked against the English keys. */
+@@ -886,6 +934,18 @@ export const fr = {
+   onboardingSave: 'Enregistrer et continuer',
+   onboardingSaving: 'Sauvegarde…',
+   keyRequired: 'Entrez une clé API pour continuer.',
++  providerNetwork: 'Connexion réseau',
++  providerNetworkChoose: 'Sélectionnez une connexion réseau',
++  providerNetworkDefault: 'Réseau par défaut (ne pas utiliser le proxy SOCKS5 de ce fournisseur)',
++  providerNetworkDefaultHint: 'Utilise le comportement réseau normal du Host, pas nécessairement une connexion directe.',
++  socks5SaveProviderFirst: 'Enregistrez ce fournisseur avant de récupérer ses modèles avec SOCKS5. Le réseau par défaut permet de récupérer les modèles depuis ce brouillon non enregistré.',
++  socks5SaveFailed: 'La configuration du fournisseur n’a pas pu être enregistrée. Les modèles n’ont pas été récupérés.',
++  socks5DiscoveryFailed: 'La configuration du fournisseur a été enregistrée, mais la découverte des modèles a échoué. Actualisez le profil et réessayez.',
++  providerNetworkSocks5: 'Proxy SOCKS5',
++  socks5ProxyUrl: 'URL SOCKS5',
++  socks5ProxyPlaceholder: 'socks5://host:port',
++  socks5ProxyInvalid: 'Saisissez une URL socks5://host:port avec un port explicite. Les identifiants, chemins, paramètres de requête et fragments ne sont pas pris en charge.',
++  socks5ProxyProtocolUnsupported: 'Sélectionnez un protocole API HTTP pris en charge avant d’enregistrer un proxy SOCKS5.',
+ } satisfies Record<keyof typeof en, string>
+ 
+ /** German dictionary, checked against the English keys. */
+@@ -1063,6 +1123,18 @@ export const de = {
+   onboardingSave: 'Speichern und fortfahren',
+   onboardingSaving: 'Speichern…',
+   keyRequired: 'Geben Sie einen API-Schlüssel ein, um fortzufahren.',
++  providerNetwork: 'Netzwerkverbindung',
++  providerNetworkChoose: 'Wählen Sie eine Netzwerkverbindung',
++  providerNetworkDefault: 'Standardnetzwerk (SOCKS5-Proxy dieses Anbieters nicht verwenden)',
++  providerNetworkDefaultHint: 'Verwendet das normale Netzwerkverhalten des Hosts, nicht unbedingt eine direkte Verbindung.',
++  socks5SaveProviderFirst: 'Speichern Sie diesen Anbieter, bevor Sie seine Modelle mit SOCKS5 abrufen. Das Standardnetzwerk kann Modelle aus diesem ungespeicherten Entwurf abrufen.',
++  socks5SaveFailed: 'Die Anbieterkonfiguration konnte nicht gespeichert werden. Modelle wurden nicht abgerufen.',
++  socks5DiscoveryFailed: 'Die Anbieterkonfiguration wurde gespeichert, aber die Modellerkennung ist fehlgeschlagen. Aktualisieren Sie das Profil und versuchen Sie es erneut.',
++  providerNetworkSocks5: 'SOCKS5-Proxy',
++  socks5ProxyUrl: 'SOCKS5-URL',
++  socks5ProxyPlaceholder: 'socks5://host:port',
++  socks5ProxyInvalid: 'Geben Sie eine socks5://host:port-URL mit explizitem Port ein. Anmeldedaten, Pfade, Abfragen und Fragmente werden nicht unterstützt.',
++  socks5ProxyProtocolUnsupported: 'Wählen Sie ein unterstütztes HTTP-API-Protokoll, bevor Sie einen SOCKS5-Proxy speichern.',
+ } satisfies Record<keyof typeof en, string>
+ 
+ /** Russian dictionary, checked against the English keys. */
+@@ -1240,6 +1312,18 @@ export const ru = {
+   onboardingSave: 'Сохранить и продолжить',
+   onboardingSaving: 'Сохранение…',
+   keyRequired: 'Введите ключ API, чтобы продолжить.',
++  providerNetwork: 'Сетевое подключение',
++  providerNetworkChoose: 'Выберите сетевое подключение',
++  providerNetworkDefault: 'Стандартная сеть (не использовать SOCKS5-прокси этого провайдера)',
++  providerNetworkDefaultHint: 'Использует обычное сетевое поведение Host, но не обязательно прямое подключение.',
++  socks5SaveProviderFirst: 'Сохраните этого провайдера, прежде чем получать модели через SOCKS5. Стандартная сеть позволяет получать модели из этого несохраненного черновика.',
++  socks5SaveFailed: 'Не удалось сохранить конфигурацию провайдера. Модели не были получены.',
++  socks5DiscoveryFailed: 'Конфигурация провайдера сохранена, но не удалось получить список моделей. Обновите профиль и повторите попытку.',
++  providerNetworkSocks5: 'SOCKS5-прокси',
++  socks5ProxyUrl: 'Адрес SOCKS5',
++  socks5ProxyPlaceholder: 'socks5://host:port',
++  socks5ProxyInvalid: 'Укажите URL socks5://host:port с явным портом. Учетные данные, путь, параметры запроса и фрагменты не поддерживаются.',
++  socks5ProxyProtocolUnsupported: 'Выберите поддерживаемый протокол HTTP API, прежде чем сохранять SOCKS5-прокси.',
+ } satisfies Record<keyof typeof en, string>
+ 
+ /** Portuguese dictionary, checked against the English keys. */
+@@ -1417,4 +1501,16 @@ export const pt = {
+   onboardingSave: 'Salvar e continuar',
+   onboardingSaving: 'Salvando…',
+   keyRequired: 'Insira uma chave de API para continuar.',
++  providerNetwork: 'Conexão de rede',
++  providerNetworkChoose: 'Selecione uma conexão de rede',
++  providerNetworkDefault: 'Rede padrão (não usar o proxy SOCKS5 deste provedor)',
++  providerNetworkDefaultHint: 'Usa o comportamento normal de rede do Host, não necessariamente uma conexão direta.',
++  socks5SaveProviderFirst: 'Salve este provedor antes de buscar modelos com SOCKS5. A rede padrão pode buscar modelos a partir deste rascunho não salvo.',
++  socks5SaveFailed: 'Não foi possível salvar a configuração do provedor. Os modelos não foram obtidos.',
++  socks5DiscoveryFailed: 'A configuração do provedor foi salva, mas a descoberta de modelos falhou. Atualize o perfil e tente novamente.',
++  providerNetworkSocks5: 'Proxy SOCKS5',
++  socks5ProxyUrl: 'URL SOCKS5',
++  socks5ProxyPlaceholder: 'socks5://host:port',
++  socks5ProxyInvalid: 'Informe uma URL socks5://host:port com porta explícita. Credenciais, caminhos, consultas e fragmentos não são compatíveis.',
++  socks5ProxyProtocolUnsupported: 'Selecione um protocolo HTTP API compatível antes de salvar um proxy SOCKS5.',
+ } satisfies Record<keyof typeof en, string>
+diff --git a/packages/client/ui-settings-models/src/client/provider-network.ts b/packages/client/ui-settings-models/src/client/provider-network.ts
+new file mode 100644
+index 00000000..b0ab10be
+--- /dev/null
++++ b/packages/client/ui-settings-models/src/client/provider-network.ts
+@@ -0,0 +1,32 @@
++/** Per-provider SOCKS5 input, using the same constraints as the pi-ai adapter. */
++import type { ModelsKey } from './locales.ts'
++
++/** Whether a provider endpoint is an absolute HTTP(S) URL. */
++export function isHttpEndpoint(value: string | undefined): boolean {
++  if (value === undefined) return false
++  try {
++    const protocol = new URL(value).protocol
++    return protocol === 'http:' || protocol === 'https:'
++  } catch {
++    return false
++  }
++}
++
++/** The HTTP protocols for which the pi-ai adapter accepts a provider proxy. */
++export const SOCKS5_PROTOCOLS: ReadonlySet<string> = new Set([
++  'anthropic-messages', 'google-generative-ai', 'openai-completions', 'openai-responses',
++])
++
++/** Validate an explicit, unauthenticated socks5://host:port endpoint. */
++export function socks5ProxyFailure(value: string, required = false): ModelsKey | undefined {
++  if (value.length === 0) return required ? 'socks5ProxyInvalid' : undefined
++  try {
++    const url = new URL(value)
++    if (url.protocol !== 'socks5:' || url.hostname.length === 0 || url.port.length === 0
++      || url.username.length > 0 || url.password.length > 0 || url.search.length > 0 || url.hash.length > 0
++      || (url.pathname.length > 0 && url.pathname !== '/')) return 'socks5ProxyInvalid'
++  } catch {
++    return 'socks5ProxyInvalid'
++  }
++  return undefined
++}
+diff --git a/packages/client/ui-settings-models/tests/provider-network.client.spec.tsx b/packages/client/ui-settings-models/tests/provider-network.client.spec.tsx
+new file mode 100644
+index 00000000..1400161d
+--- /dev/null
++++ b/packages/client/ui-settings-models/tests/provider-network.client.spec.tsx
+@@ -0,0 +1,157 @@
++// @vitest-environment jsdom
++import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
++import { act, within } from '@testing-library/react'
++import { afterEach, expect, it, vi } from 'vitest'
++import Schema from '@deepseek-ai/schemastery'
++import { Context } from '@deepseek-ai/cordis'
++import { bindSnapshotSelector } from '@deepseek-ai/dsh-client-test-runtime'
++import type { SettingsNamespaceView } from '@deepseek-ai/dsh-api-remotes/client'
++import type { JsonValue } from '@deepseek-ai/dsh-util-values'
++import { ModelsSection } from '../src/client/ModelsSection.tsx'
++import type { ModelsSectionProps } from '../src/client/ModelsSection.tsx'
++import { CustomProviderCard } from '../src/client/CustomProviderCard.tsx'
++import { SettingsDescribeMirror } from '@deepseek-ai/dsh-client-ui-settings/src/client/settings-mirror.ts'
++import { ModelsSettingsStore } from '../src/client/store.ts'
++import { createModelsOperations } from '../src/client/operations.ts'
++import { en } from '../src/client/locales.ts'
++import { settingsSchema } from './settings-schema.client.ts'
++import { ProviderNetworkEditor } from '../src/client/ProviderNetworkEditor.tsx'
++import { socks5ProxyFailure } from '../src/client/provider-network.ts'
++
++afterEach(cleanup)
++const t = (key: keyof typeof en) => en[key]
++const protocols = ['openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai']
++const ok = <T,>(value: T) => ({ ok: true as const, value })
++const config = Schema.object({ providers: Schema.dict(Schema.object({
++  socks5Proxy: Schema.string(), apiKeyEnv: Schema.string().role('credential-ref'),
++  displayName: Schema.string(), api: Schema.union(protocols), baseURL: Schema.string(),
++  models: Schema.array(Schema.object({ id: Schema.string().required(), name: Schema.string() })),
++  reasoning: Schema.union(['off', 'high']),
++})) })
++
++interface SectionOptions {
++  providers?: Record<string, JsonValue>
++  user?: Record<string, JsonValue>
++  tokens?: readonly string[]
++}
++
++function mountSection(options: SectionOptions = {}) {
++  const providers = options.providers ?? { openai: { api: 'openai-completions', socks5Proxy: 'socks5://127.0.0.1:1080', models: [{ id: 'old' }] } }
++  const namespace: SettingsNamespaceView = {
++    ns: 'llm-pi-ai', schema: JSON.parse(JSON.stringify(config.toJSON())) as JsonValue,
++    value: { providers }, base: { providers: options.providers ?? {} }, user: { providers: options.user ?? providers },
++    autoGenerate: true, applies: 'live', secrets: [], revision: 2,
++  }
++  const tokens = options.tokens ?? ['socks5://127.0.0.1:1080']
++  const order = new Map(tokens.map((token, i) => [token, i]))
++  const calls: { name: string; body: unknown }[] = []
++  const mutate = vi.fn((ns: string, ops: ({ op: string; path: string[]; value?: JsonValue })[], revision?: number) => {
++    calls.push({ name: 'mutate', body: ops })
++    for (const op of ops) {
++      if (op.path[2] === 'socks5Proxy') {
++        const key = String(op.value)
++        const index = order.get(key)
++        if (index !== undefined) order.set(key, index + 1)
++      }
++    }
++    return Promise.resolve(ok({ ...namespace, revision: (revision ?? 0) + 1 }))
++  })
++  const discover = vi.fn((ns: string, payload: Record<string, JsonValue>) => {
++    calls.push({ name: 'discover', body: payload })
++    return Promise.resolve(ok([]))
++  })
++  const listProviders = vi.fn(() => Promise.resolve(ok(Object.keys(providers).map(id => ({ id, name: id })))))
++  const listConfigurable = vi.fn(() => Promise.resolve(ok(Object.keys(providers).map(id => ({ provider: id, displayName: id, settingsNs: 'llm-pi-ai', settingsPath: ['providers', id], declared: true })))))
++  const face = { llm: { listProviders, listConfigurableProviders: listConfigurable, discoverModels: discover },
++    settings: { describe: vi.fn(() => Promise.resolve(ok({ writable: true, namespaces: [namespace] }))), mutate },
++    credentials: { describe: vi.fn((refs: string[]) => Promise.resolve(ok(Object.fromEntries(refs.map(ref => [ref, { configured: true, masked: '***', source: 'file', writable: true }]))))), set: vi.fn(), unset: vi.fn() } }
++  const ctx = Object.assign(new Context(), { remote: face })
++  const controller = new ModelsSettingsStore(ctx, settingsSchema, new SettingsDescribeMirror(ctx))
++  const injected: ModelsSectionProps = {
++    controller,
++    useSnapshot: bindSnapshotSelector(controller.store),
++    operations: createModelsOperations(ctx),
++    schema: settingsSchema,
++    t,
++    renderSlot: () => null,
++  }
++  return { controller, namespace, face, injected, mutate, discover, calls, order }
++}
++
++const operations = (face: ReturnType<typeof mountSection>['face']) => createModelsOperations(Object.assign(new Context(), { remote: face }))
++
++it('validates provider SOCKS5 without credentials or ambiguous defaults', () => {
++  expect(socks5ProxyFailure('')).toBeUndefined()
++  expect(socks5ProxyFailure('socks5://127.0.0.1:1080')).toBeUndefined()
++  expect(socks5ProxyFailure('socks5://user:pass@127.0.0.1:1080', true)).toBe('socks5ProxyInvalid')
++  expect(socks5ProxyFailure('socks5://127.0.0.1', true)).toBe('socks5ProxyInvalid')
++  expect(socks5ProxyFailure('http://127.0.0.1:1080', true)).toBe('socks5ProxyInvalid')
++})
++
++it('keeps an explicit omitted choice and only shows the endpoint input for SOCKS5', () => {
++  const onChange = vi.fn()
++  const view = render(<ProviderNetworkEditor mode="" value="" disabled={false} t={t} onChange={onChange} />)
++  expect(screen.getByLabelText<HTMLSelectElement>(en.providerNetwork).value).toBe('')
++  expect(screen.queryByLabelText(en.socks5ProxyUrl)).toBeNull()
++  fireEvent.change(screen.getByLabelText(en.providerNetwork), { target: { value: 'socks5' } })
++  expect(onChange).toHaveBeenLastCalledWith('socks5', 'socks5://')
++  view.rerender(<ProviderNetworkEditor mode="socks5" value="socks5://user:pass@127.0.0.1:1080" disabled={false} t={t} onChange={onChange} />)
++  expect(screen.getByText(en.socks5ProxyInvalid)).toBeTruthy()
++  view.rerender(<ProviderNetworkEditor mode="default" value="" disabled={false} t={t} onChange={onChange} />)
++  expect(screen.queryByLabelText(en.socks5ProxyUrl)).toBeNull()
++})
++
++it('saves API and proxy first and discovers through the same provider', async () => {
++  const h = mountSection({ tokens: ['socks5://127.0.0.1:1080', 'socks5://127.0.0.1:1081'] })
++  await h.controller.load()
++  render(<ModelsSection {...h.injected} />)
++  const row = screen.getByText('openai').closest('li')!
++  fireEvent.click(within(row).getByText(en.edit))
++  fireEvent.click(document.querySelector('summary')!)
++  const url = screen.getByLabelText<HTMLInputElement>(en.baseUrl)
++  fireEvent.change(url, { target: { value: 'https://new.example/v1' } })
++  const proxy = screen.getByLabelText<HTMLInputElement>(en.socks5ProxyUrl)
++  fireEvent.change(proxy, { target: { value: 'socks5://127.0.0.1:1081' } })
++  fireEvent.click(screen.getByRole('button', { name: en.fetchModels }))
++  await waitFor(() => { expect(h.discover).toHaveBeenCalledOnce() })
++  expect(h.calls.findIndex(x => x.name === 'mutate')).toBeLessThan(h.calls.findIndex(x => x.name === 'discover'))
++  expect(h.calls[0].body).toEqual([
++    { op: 'set', path: ['providers', 'openai', 'baseURL'], value: 'https://new.example/v1' },
++    { op: 'set', path: ['providers', 'openai', 'socks5Proxy'], value: 'socks5://127.0.0.1:1081' },
++  ])
++  expect(h.discover).toHaveBeenCalledWith('llm-pi-ai', { provider: 'openai' })
++  // Cancel must not write or close a pending change into the provider's fields.
++  fireEvent.click(screen.getByText(en.cancel))
++  expect(h.mutate).toHaveBeenCalledOnce()
++})
++
++it('discovers an empty-model custom provider through its one-shot SOCKS5 draft', async () => {
++  const h = mountSection({ providers: {} })
++  const onClose = vi.fn()
++  render(<CustomProviderCard taken={[]} protocols={protocols} reasoningLevels={['off', 'high']} revision={2}
++    operations={operations(h.face)} t={t} readOnly={false} onClose={onClose} />)
++  expect(screen.getByRole('button', { name: en.fetchModels }).disabled).toBe(true)
++  fireEvent.change(screen.getByLabelText(en.customRoute), { target: { value: 'newsocks' } })
++  fireEvent.change(screen.getByLabelText(en.baseUrl), { target: { value: 'https://new.example/v1' } })
++  fireEvent.change(screen.getByLabelText(en.providerNetwork), { target: { value: 'socks5' } })
++  fireEvent.change(screen.getByLabelText(en.socks5ProxyUrl), { target: { value: 'socks5://127.0.0.1:1081' } })
++  expect(screen.getByRole('button', { name: en.fetchModels }).disabled).toBe(false)
++  fireEvent.click(screen.getByRole('button', { name: en.fetchModels }))
++  await waitFor(() => { expect(h.discover).toHaveBeenCalledOnce() })
++  expect(h.discover).toHaveBeenCalledWith('llm-pi-ai', {
++    baseURL: 'https://new.example/v1',
++    api: 'openai-completions',
++    socks5Proxy: 'socks5://127.0.0.1:1081',
++  })
++  expect(h.mutate).not.toHaveBeenCalled()
++  expect(onClose).not.toHaveBeenCalled()
++  h.discover.mockClear()
++  fireEvent.change(screen.getByLabelText(en.providerNetwork), { target: { value: 'default' } })
++  fireEvent.click(screen.getByRole('button', { name: en.fetchModels }))
++  await waitFor(() => { expect(h.discover).toHaveBeenCalledOnce() })
++  expect(h.discover).toHaveBeenCalledWith('llm-pi-ai', {
++    baseURL: 'https://new.example/v1', api: 'openai-completions',
++  })
++  expect(h.mutate).not.toHaveBeenCalled()
++  await act(async () => { await Promise.resolve() })
++})
+diff --git a/packages/llm/llm-pi-ai/package.json b/packages/llm/llm-pi-ai/package.json
+index fa147856..5fd50f35 100644
+--- a/packages/llm/llm-pi-ai/package.json
++++ b/packages/llm/llm-pi-ai/package.json
+@@ -44,6 +44,7 @@
+   },
+   "dependencies": {
+     "@deepseek-ai/dsh-brand": "workspace:*",
++    "@deepseek-ai/dsh-http-proxy": "workspace:*",
+     "@deepseek-ai/dsh-util-values": "workspace:*",
+     "@deepseek-ai/schemastery": "workspace:~",
+     "@earendil-works/pi-ai": "^1.3.0"
+@@ -56,7 +57,6 @@
+     "@deepseek-ai/dsh-authorization": "workspace:*",
+     "@deepseek-ai/dsh-credentials": "workspace:*",
+     "@deepseek-ai/dsh-fs": "workspace:*",
+-    "@deepseek-ai/dsh-http-proxy": "workspace:*",
+     "@deepseek-ai/dsh-launch-environment": "workspace:*",
+     "@deepseek-ai/dsh-llm": "workspace:*",
+     "@deepseek-ai/dsh-llm-deepseek": "workspace:*",
+diff --git a/packages/llm/llm-pi-ai/src/adapter.ts b/packages/llm/llm-pi-ai/src/adapter.ts
+index f3f9ac00..e4ff5894 100644
+--- a/packages/llm/llm-pi-ai/src/adapter.ts
++++ b/packages/llm/llm-pi-ai/src/adapter.ts
+@@ -57,6 +57,7 @@ import type {
+   ToolSchema,
+ } from '@deepseek-ai/dsh-llm'
+ import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
++import { openSocks5Scope } from '@deepseek-ai/dsh-http-proxy'
+ import { idleWatchdog, timeoutOf } from '@deepseek-ai/dsh-timeout'
+ import type { ResolvedPiAiProviderProfile } from './config.ts'
+ import { requestImageTarget, toPiContext } from './context.ts'
+@@ -442,6 +443,7 @@ export class PiAiAdapter extends LlmAdapter {
+     using watchdog = idleWatchdog(upstream, streamIdleTimeoutMs, 'LLM_STREAM_IDLE_TIMEOUT')
+ 
+     try {
++      await using proxy = profile.socks5Proxy === undefined ? undefined : await openSocks5Scope(profile.socks5Proxy)
+       const containsImage = options.messages.some(message => contentHasImage(message.content))
+       if (containsImage && !model.input.includes('image')) {
+         throw new LlmError(`pi-ai model "${model.id}" does not support image input`, 'UNSUPPORTED_CONTENT')
+@@ -472,14 +474,16 @@ export class PiAiAdapter extends LlmAdapter {
+       const { context, digest } = bindThinkingToPrefix(converted, model.api, prefixDigests, manualThinking, (count) => {
+         this.config.onThinkingOmitted?.({ provider: options.provider, model: options.model, count })
+       })
+-      const events = snapshot.models.streamSimple(model, context, {
++      const openStream = () => snapshot.models.streamSimple(model, context, {
+         ...profileOptions(profile, reasoning, apiKey),
++        ...proxy === undefined ? {} : { transport: 'sse' },
+         ...options.temperature === undefined ? {} : { temperature: options.temperature },
+         ...options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens },
+         ...options.sessionId === undefined ? {} : { sessionId: String(options.sessionId) },
+         signal: watchdog.signal,
+         headers: requestHeaders(profile.headers, options, model.baseUrl, this.config.prepareHeaders),
+       })
++      const events = proxy === undefined ? openStream() : proxy.run(openStream)
+       const iterator = toStreamChunks(events, model.contextWindow, options.signal, model.id, digest)[Symbol.asyncIterator]()
+       let exhausted = false
+       try {
+diff --git a/packages/llm/llm-pi-ai/src/config.ts b/packages/llm/llm-pi-ai/src/config.ts
+index 9de6c441..dc9ff1bd 100644
+--- a/packages/llm/llm-pi-ai/src/config.ts
++++ b/packages/llm/llm-pi-ai/src/config.ts
+@@ -17,6 +17,7 @@ import type { Volatile } from '@deepseek-ai/cordis'
+ import type { CacheRetention, ChatTemplateKwargValue, ModelThinkingLevel, Provider, ThinkingBudgets, Transport } from '@earendil-works/pi-ai'
+ import z from '@deepseek-ai/schemastery'
+ import { credentialRef } from '@deepseek-ai/dsh-credentials'
++import { parseSocks5ProxyUrl } from '@deepseek-ai/dsh-http-proxy'
+ import type { CredentialRef } from '@deepseek-ai/dsh-credentials'
+ import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
+ import { resolveRetryPolicy, RetryPolicySchema } from '@deepseek-ai/dsh-llm'
+@@ -103,6 +104,8 @@ export type {
+ 
+ /** Configuration for one pi-ai provider route; the `providers` dict key IS the route. */
+ export interface PiAiProviderProfile {
++  /** Optional SOCKS5 endpoint for this route's model discovery and inference. */
++  socks5Proxy?: string
+   /** Credential reference (environment-variable name) resolved per request through `ctx.credentials`. */
+   apiKeyEnv?: string
+   /** Name shown by configuration surfaces; defaults to the route key. */
+@@ -354,6 +357,7 @@ const modelOverride: z<PiAiModelOverride> = z.object(modelFields)
+ 
+ const profile = z.object({
+   apiKeyEnv: z.string().role('credential-ref'),
++  socks5Proxy: z.string(),
+   displayName: z.string(),
+   api: z.union(supportedProtocols()),
+   baseURL: z.string(),
+@@ -384,6 +388,11 @@ export const Config = z.object({
+   providers: z.dict(profile).default({}).volatile(),
+ })
+ 
++/** HTTP-only protocols supported for custom routes. */
++export const MODEL_HTTP_PROTOCOLS: ReadonlySet<string> = new Set([
++  'anthropic-messages', 'google-generative-ai', 'openai-completions', 'openai-responses',
++])
++
+ /**
+  * Reject new or changed provider profiles that cannot be served. Unchanged
+  * stored profiles may need repair after a catalog upgrade and do not block
+@@ -450,6 +459,13 @@ export function resolveProfiles(
+   for (const [provider, source] of entries) {
+     rejectRemovedFields(provider, source)
+     if (provider.length === 0) throw new Error('llm-pi-ai: provider names must be non-empty')
++    if (source.socks5Proxy !== undefined) {
++      parseSocks5ProxyUrl(source.socks5Proxy)
++      if (source.api === undefined || !MODEL_HTTP_PROTOCOLS.has(source.api)
++        || source.transport === 'websocket' || source.transport === 'websocket-cached') {
++        throw new Error(`llm-pi-ai: provider "${provider}" must explicitly select a supported HTTP API for socks5Proxy`)
++      }
++    }
+     if (source.baseURL !== undefined && source.baseURL.length === 0) {
+       throw new Error(`llm-pi-ai: provider "${provider}" has an empty baseURL`)
+     }
+diff --git a/packages/llm/llm-pi-ai/src/discovery.ts b/packages/llm/llm-pi-ai/src/discovery.ts
+index 020861bc..2309b8b8 100644
+--- a/packages/llm/llm-pi-ai/src/discovery.ts
++++ b/packages/llm/llm-pi-ai/src/discovery.ts
+@@ -26,26 +26,9 @@
+ import { INVALID_CREDENTIAL_CODE, LlmError, normalizeApiKey } from '@deepseek-ai/dsh-llm'
+ import type { LlmDiscoveredModel, LlmModelDiscoveryOperation } from '@deepseek-ai/dsh-llm'
+ import { attributionHeaders } from '@deepseek-ai/dsh-llm'
++import { openSocks5Scope, parseSocks5ProxyUrl } from '@deepseek-ai/dsh-http-proxy'
+ import { catalogModels } from './catalog.ts'
+-
+-/**
+- * Protocols whose model listing this module can read. OpenAI protocols use
+- * bearer auth at `GET {baseURL}/models`; Anthropic Messages uses `x-api-key`
+- * and `anthropic-version` at its native `GET /v1/models`; Gemini uses
+- * `x-goog-api-key` at `GET {baseURL}/models`. Azure is absent
+- * despite its OpenAI lineage — it authenticates with an `api-key` header and
+- * requires an `api-version` query — and Codex authenticates through OAuth;
+- * guessing at either would report an authentication failure as a provider
+- * with no models. pi-ai's remaining protocols are absent for the same reason.
+- * The route protocol table in `provider.ts` may name a protocol absent here;
+- * discovery reports it as unsupported.
+- */
+-const LISTABLE_PROTOCOLS: ReadonlySet<string> = new Set([
+-  'anthropic-messages',
+-  'google-generative-ai',
+-  'openai-completions',
+-  'openai-responses',
+-])
++import { MODEL_HTTP_PROTOCOLS } from './config.ts'
+ 
+ /** Stable API version required by Anthropic's model-listing endpoint. */
+ const ANTHROPIC_VERSION = '2023-06-01'
+@@ -303,6 +286,8 @@ function usableProbeKey(raw: string): string {
+ 
+ /** Host-owned profile inputs that a configuration draft deliberately omits. */
+ export interface StoredModelDiscoveryProfile {
++  /** The named provider's SOCKS5 endpoint, if configured. */
++  readonly socks5Proxy?: string
+   /** Deployment headers configured on the named route. */
+   readonly headers: Readonly<Record<string, string>> | undefined
+   /** Resolve the named route's credential only when the draft carries none. */
+@@ -323,6 +308,9 @@ export async function discoverModels(
+   request: LlmModelDiscoveryOperation,
+   storedProfile?: () => StoredModelDiscoveryProfile | undefined,
+ ): Promise<readonly LlmDiscoveredModel[]> {
++  // A supplied draft proxy is validated even when a catalog answer needs no
++  // network, so a malformed explicit choice never silently falls back.
++  if (request.socks5Proxy !== undefined) parseSocks5ProxyUrl(request.socks5Proxy)
+   // A catalog route already has its answer, and a better one: the installed
+   // entries carry context windows and output caps no listing endpoint reports.
+   if (request.provider !== undefined) {
+@@ -351,7 +339,7 @@ export async function discoverModels(
+   // when the endpoint speaks something else (an Anthropic gateway answers 401,
+   // which reads as a credential problem), and hand-entry remains the way out.
+   const api = request.api ?? 'openai-completions'
+-  if (!LISTABLE_PROTOCOLS.has(api)) {
++  if (!MODEL_HTTP_PROTOCOLS.has(api)) {
+     throw new LlmError(
+       `pi-ai protocol "${api}" has no model listing this build can read; enter this provider's models by hand`,
+       'DISCOVERY_UNSUPPORTED',
+@@ -366,6 +354,11 @@ export async function discoverModels(
+   const stored = storedProfile?.()
+   const supplied = request.apiKey ?? await stored?.resolveApiKey()
+   const apiKey = supplied === undefined ? undefined : usableProbeKey(supplied)
++  // A supplied draft proxy wins over the stored route; omission keeps the stored
++  // behavior. The scope is installed before the fetch and covers its response
++  // body; `using` releases it on every outcome, including a failed fetch.
++  const socks5Proxy = request.socks5Proxy ?? stored?.socks5Proxy
++  await using proxy = socks5Proxy === undefined ? undefined : await openSocks5Scope(socks5Proxy)
+   let response: Response
+   try {
+     const headers = new Headers(stored?.headers === undefined ? undefined : Object.entries(stored.headers))
+@@ -379,11 +372,12 @@ export async function discoverModels(
+       headers.set('authorization', `Bearer ${apiKey}`)
+     }
+     for (const [name, value] of Object.entries(attributionHeaders())) headers.set(name, value)
+-    response = await fetch(url, {
++    const send = () => fetch(url, {
+       method: 'GET',
+       headers,
+       ...request.signal === undefined ? {} : { signal: request.signal },
+     })
++    response = await (proxy === undefined ? send() : proxy.run(send))
+   } catch (error: unknown) {
+     if (request.signal?.aborted) {
+       throw new LlmError('model discovery aborted by caller', 'ABORTED', { cause: error })
+diff --git a/packages/llm/llm-pi-ai/src/index.ts b/packages/llm/llm-pi-ai/src/index.ts
+index a671b722..2a1d3f47 100644
+--- a/packages/llm/llm-pi-ai/src/index.ts
++++ b/packages/llm/llm-pi-ai/src/index.ts
+@@ -293,15 +293,16 @@ export function apply(ctx: Context, config: Config): void {
+     if (profile === undefined) return undefined
+     return {
+       headers: profile.headers,
++      ...profile.socks5Proxy === undefined ? {} : { socks5Proxy: profile.socks5Proxy },
+       resolveApiKey: () => resolveApiKey(provider, profile),
+     }
+   }
+   // Interrogating an endpoint is a configuration-time action over a draft, so
+   // it is offered for the whole namespace rather than per route: the provider
+-  // a surface is adding does not exist yet. The draft is the whole request
+-  // except the stored credential and deployment-owned headers: the curated UI
+-  // accepts neither, so an already-configured route supplies both inside the
+-  // Host rather than widening the discovery request.
++  // a surface is adding does not exist yet. The draft supplies its endpoint and
++  // one-shot credential, and may supply its own SOCKS5 endpoint. Stored headers
++  // and credentials still come from the named route; an explicit draft proxy
++  // wins over the route's saved proxy during this interrogation.
+   ctx.llm.registerModelDiscovery(settingsNs, (request, signal) => discoverModels(
+     { ...request, ...signal === undefined ? {} : { signal } },
+     () => storedDiscoveryProfile(request.provider),
+diff --git a/packages/llm/llm-pi-ai/tests/draft-socks5-discovery.spec.ts b/packages/llm/llm-pi-ai/tests/draft-socks5-discovery.spec.ts
+new file mode 100644
+index 00000000..4f57c7aa
+--- /dev/null
++++ b/packages/llm/llm-pi-ai/tests/draft-socks5-discovery.spec.ts
+@@ -0,0 +1,166 @@
++import { createServer, type Server } from 'node:http'
++import { connect, createServer as createNetServer, type Server as NetServer } from 'node:net'
++import type { AddressInfo } from 'node:net'
++import { afterAll, beforeAll, describe, expect, it } from 'vitest'
++import { installProxyFromEnvironment } from '@deepseek-ai/dsh-http-proxy'
++import { discoverModels } from '../src/discovery.ts'
++
++let model: Server
++let proxy: NetServer
++let proxyHits = 0
++let directHits = 0
++let modelURL: string
++let proxyURL: string
++
++beforeAll(async () => {
++  model = createServer((request, response) => {
++    directHits++
++    if (request.url === '/v1/models') {
++      response.writeHead(200, { 'content-type': 'application/json' })
++      response.end('{"data":[{"id":"draft-model"}]}')
++    } else {
++      response.writeHead(404)
++      response.end()
++    }
++  })
++  await new Promise<void>(resolve => model.listen(0, '127.0.0.1', resolve))
++  modelURL = `http://127.0.0.1:${(model.address() as AddressInfo).port}`
++
++  // A minimal no-auth SOCKS5 endpoint. It observes the handshake and connects
++  // the requested local target, enough to prove routing without any external
++  // network or credentials.
++  proxy = createNetServer(socket => {
++    socket.once('data', handshake => {
++      if (handshake[0] !== 5 || handshake[1] !== 1 || handshake[2] !== 0) {
++        socket.destroy()
++        return
++      }
++      socket.write(Buffer.from([5, 0]))
++      socket.once('data', request => {
++        if (request[0] !== 5 || request[1] !== 1 || request[3] !== 1) {
++          socket.destroy()
++          return
++        }
++        const port = request.readUInt16BE(request.length - 2)
++        proxyHits++
++        socket.write(Buffer.from([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]))
++        const upstream = connect(port, '127.0.0.1', () => socket.pipe(upstream).pipe(socket))
++        upstream.on('error', () => socket.destroy())
++      })
++    })
++    socket.on('error', () => undefined)
++  })
++  await new Promise<void>(resolve => proxy.listen(0, '127.0.0.1', resolve))
++  proxyURL = `socks5://127.0.0.1:${(proxy.address() as AddressInfo).port}`
++})
++
++afterAll(async () => {
++  await Promise.all([
++    new Promise<void>(resolve => model.close(() => resolve())),
++    new Promise<void>(resolve => proxy.close(() => resolve())),
++  ])
++})
++
++async function withScopedGlobal(): Promise<() => Promise<void>> {
++  return installProxyFromEnvironment(
++    { get: name => name === 'HTTPS_PROXY' ? { value: proxyURL } : undefined },
++    () => undefined,
++    { scopedSocks5: true },
++  )
++}
++
++describe('draft SOCKS5 discovery', () => {
++  it('routes an explicit endpoint through the proxy without persisting a provider', async () => {
++    const dispose = await withScopedGlobal()
++    const before = proxyHits
++    try {
++      const models = await discoverModels({
++        baseURL: `${modelURL}/v1`,
++        api: 'openai-completions',
++        socks5Proxy: proxyURL,
++      })
++      expect(models.map(row => row.id)).toEqual(['draft-model'])
++      expect(proxyHits).toBeGreaterThan(before)
++      expect(directHits).toBe(1)
++    } finally {
++      await dispose()
++    }
++  })
++
++  it('gives the explicit draft proxy precedence over a stored route proxy', async () => {
++    const dispose = await withScopedGlobal()
++    const before = proxyHits
++    try {
++      const models = await discoverModels({
++        provider: 'draft-route',
++        baseURL: `${modelURL}/v1`,
++        api: 'openai-completions',
++        socks5Proxy: proxyURL,
++      }, () => ({
++        socks5Proxy: 'socks5://127.0.0.1:9',
++        headers: undefined,
++        resolveApiKey: async () => undefined,
++      }))
++      expect(models).toEqual([{ id: 'draft-model', name: 'draft-model' }])
++      expect(proxyHits).toBeGreaterThan(before)
++    } finally {
++      await dispose()
++    }
++  })
++
++  it('rejects an invalid explicit draft proxy even when the provider is in the catalog', async () => {
++    const before = directHits
++    const discard = await withScopedGlobal()
++    try {
++      expect(directHits).toBe(before)
++      await expect(discoverModels({
++        provider: 'deepseek',
++        socks5Proxy: 'socks5://127.0.0.1',
++      })).rejects.toThrow(/socks5Proxy must be/)
++      await expect(discoverModels({
++        baseURL: `${modelURL}/v1`,
++        api: 'openai-completions',
++        socks5Proxy: 'socks5://127.0.0.1',
++      })).rejects.toThrow(/socks5Proxy must be/)
++    } finally {
++      await discard()
++    }
++  })
++
++  it('uses the stored proxy only when the draft omits the field', async () => {
++    const dispose = await withScopedGlobal()
++    const before = proxyHits
++    try {
++      const models = await discoverModels({
++        provider: 'draft-route',
++        baseURL: `${modelURL}/v1`,
++        api: 'openai-completions',
++      }, () => ({
++        socks5Proxy: proxyURL,
++        headers: undefined,
++        resolveApiKey: async () => undefined,
++      }))
++      expect(models).toEqual([{ id: 'draft-model', name: 'draft-model' }])
++      expect(proxyHits).toBeGreaterThan(before)
++    } finally {
++      await dispose()
++    }
++  })
++
++  it('does not make a direct request when the explicit proxy scope fails', async () => {
++    const dispose = await withScopedGlobal()
++    const before = directHits
++    try {
++      await expect(discoverModels({
++        baseURL: `${modelURL}/v1`,
++        api: 'openai-completions',
++        socks5Proxy: 'socks5://127.0.0.1:9',
++      })).rejects.toMatchObject({ code: 'DISCOVERY_FAILED' })
++      // Port 9 is not listening; a fallback would still reach the local listing
++      // endpoint and increment this counter.
++      expect(directHits).toBe(before)
++    } finally {
++      await dispose()
++    }
++  })
++})
+diff --git a/packages/llm/llm/src/types.ts b/packages/llm/llm/src/types.ts
+index 8a48b898..fb1f716c 100644
+--- a/packages/llm/llm/src/types.ts
++++ b/packages/llm/llm/src/types.ts
+@@ -313,6 +313,8 @@ export interface LlmModelDiscoveryRequest {
+   baseURL?: string
+   /** Wire protocol the endpoint speaks, when the draft names one. */
+   api?: string
++  /** SOCKS5 endpoint for this interrogation alone; overrides a stored route's proxy. */
++  socks5Proxy?: string
+   /** Credential for this interrogation alone; the harness never stores it. */
+   apiKey?: string
+ }
+diff --git a/packages/util/http-proxy/src/index.ts b/packages/util/http-proxy/src/index.ts
+index 0e85b19a..1cfec829 100644
+--- a/packages/util/http-proxy/src/index.ts
++++ b/packages/util/http-proxy/src/index.ts
+@@ -6,12 +6,7 @@
+  * environment and installs it as undici's global dispatcher, which is what `fetch` resolves — so
+  * LLM adapters, web search, MCP over HTTP, and telemetry are covered without touching their code.
+  *
+- * This is a library, not a plugin: transport policy has one answer per process, so there is nothing
+- * for a composition to mount, swap, or scope.
+- *
+- * Five functions, one per way a caller needs the policy — install it, build a dispatcher with its
+- * own transport choices, ask how to send one request, build a child's environment, and strip the
+- * ambient one for a replay.
++ * A provider can opt specific Fetch operations into a separate SOCKS5 dispatcher.
+  * @module @deepseek-ai/dsh-http-proxy
+  */
+ 
+@@ -24,3 +19,4 @@ export {
+   type DispatcherOptions,
+   type ProxyRoute,
+ } from './install.ts'
++export { openSocks5Scope, parseSocks5ProxyUrl } from './socks5.ts'
+diff --git a/packages/util/http-proxy/src/install.ts b/packages/util/http-proxy/src/install.ts
+index c8cafd4a..9b5995da 100644
+--- a/packages/util/http-proxy/src/install.ts
++++ b/packages/util/http-proxy/src/install.ts
+@@ -8,6 +8,7 @@
+  */
+ 
+ import type { Dispatcher, Pool } from 'undici'
++import { withScopedSocks5 } from './socks5.ts'
+ import {
+   isSupportedProxyUrl,
+   POLICY_ENV_NAMES,
+@@ -322,11 +323,24 @@ export function proxyEnvironmentForChild(): Readonly<Record<string, string | und
+ export async function installProxyFromEnvironment(
+   env: EnvLookup,
+   report: (message: string) => void,
+-  options: DispatcherOptions = {},
++  options: DispatcherOptions & { readonly scopedSocks5?: boolean } = {},
+ ): Promise<() => Promise<void>> {
+   const { policy, diagnostics } = resolveProxyPolicy(env)
+   for (const diagnostic of diagnostics) report(diagnostic.message)
+-  return await installGlobalProxy(policy, options)
++  const dispose = await installGlobalProxy(policy, options)
++  if (!options.scopedSocks5) return dispose
++  try {
++    const { getGlobalDispatcher, setGlobalDispatcher } = await import('undici')
++    const fallback = getGlobalDispatcher()
++    setGlobalDispatcher(withScopedSocks5(fallback))
++    return async () => {
++      setGlobalDispatcher(fallback)
++      await dispose()
++    }
++  } catch (error: unknown) {
++    await dispose()
++    throw error
++  }
+ }
+ 
+ /**
+diff --git a/packages/util/http-proxy/src/socks5.ts b/packages/util/http-proxy/src/socks5.ts
+new file mode 100644
+index 00000000..50e3771f
+--- /dev/null
++++ b/packages/util/http-proxy/src/socks5.ts
+@@ -0,0 +1,43 @@
++/** Request-scoped SOCKS5 routing for SDKs using Node Fetch. */
++
++import { AsyncLocalStorage } from 'node:async_hooks'
++import type { Dispatcher } from 'undici'
++
++const route = new AsyncLocalStorage<Dispatcher>()
++const scopedDispatchers = new WeakSet<Dispatcher>()
++
++/** Validate a SOCKS5 endpoint with an explicit port and no embedded credentials. */
++export function parseSocks5ProxyUrl(value: string): URL {
++  const url = URL.parse(value)
++  if (url === null || url.protocol !== 'socks5:' || !url.hostname || !Number(url.port)
++    || url.username || url.password || url.search || url.hash || (url.pathname !== '' && url.pathname !== '/')) {
++    throw new Error('socks5Proxy must be a socks5://host:port URL without credentials, path, query, or fragment')
++  }
++  return url
++}
++
++/** Install scoped routing over the existing dispatcher without changing unscoped requests. */
++export function withScopedSocks5(fallback: Dispatcher): Dispatcher {
++  const dispatcher = fallback.compose(dispatch => (options, handler) => {
++    const scoped = route.getStore()
++    return scoped === undefined ? dispatch(options, handler) : scoped.dispatch(options, handler)
++  })
++  scopedDispatchers.add(dispatcher)
++  return dispatcher
++}
++
++/** Own a SOCKS5 tunnel for one provider operation, including its response body. */
++export async function openSocks5Scope(proxyUrl: string): Promise<{
++  run<T>(operation: () => T): T
++  [Symbol.asyncDispose](): Promise<void>
++}> {
++  const { getGlobalDispatcher, Socks5ProxyAgent } = await import('undici')
++  if (!scopedDispatchers.has(getGlobalDispatcher())) {
++    throw new Error('Provider SOCKS5 routing is unavailable in this Host')
++  }
++  const dispatcher = new Socks5ProxyAgent(parseSocks5ProxyUrl(proxyUrl))
++  return {
++    run: operation => route.run(dispatcher, operation),
++    [Symbol.asyncDispose]: () => dispatcher.destroy(),
++  }
++}
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 870be349..30d85343 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -13590,6 +13590,9 @@ importers:
+       '@deepseek-ai/dsh-brand':
+         specifier: workspace:*
+         version: link:../../util/brand
++      '@deepseek-ai/dsh-http-proxy':
++        specifier: workspace:*
++        version: link:../../util/http-proxy
+       '@deepseek-ai/dsh-util-values':
+         specifier: workspace:*
+         version: link:../../util/values
+@@ -13621,9 +13624,6 @@ importers:
+       '@deepseek-ai/dsh-fs':
+         specifier: workspace:*
+         version: link:../../fs/fs
+-      '@deepseek-ai/dsh-http-proxy':
+-        specifier: workspace:*
+-        version: link:../../util/http-proxy
+       '@deepseek-ai/dsh-launch-environment':
+         specifier: workspace:*
+         version: link:../../util/launch-environment

@@ -1,0 +1,7 @@
+{
+  "name": "dsh-local-web-session-refresh",
+  "private": true,
+  "type": "module",
+  "exports": { ".": "./host.mjs", "./client": "./client.js" },
+  "dsh": { "client": { "platform": "web", "inject": ["sessions", "connection"] } }
+}

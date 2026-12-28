@@ -1,0 +1,38 @@
+# Optional public mTLS edge. Review all values before enabling.
+# This template is for a local test or a user-owned Funnel. It does not
+# create certificates, tailnets, DNS, or public permissions.
+{
+	admin off
+	auto_https off
+	persist_config off
+	servers {
+		protocols h1 h2
+		strict_sni_host on
+	}
+	log {
+		exclude http.log.access http.log.error
+	}
+}
+
+{{HOST}} {
+	bind 127.0.0.1
+	tls {{CERT_FILE}} {{KEY_FILE}} {
+		client_auth {
+			mode require_and_verify
+			trust_pool file {{CLIENT_CA}}
+		}
+	}
+
+	@mtls {
+		path {{ALLOWED_PATHS}}
+		expression `"{{CLIENT_SAN}}" in {http.request.tls.client.san.dns_names}`
+	}
+	handle @mtls {
+		route {
+			{{MTLS_BACKEND}}
+		}
+	}
+	handle {
+		{{UNKNOWN_ROUTE}}
+	}
+}

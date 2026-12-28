@@ -1,0 +1,700 @@
+diff --git a/packages/acp/acp/package.json b/packages/acp/acp/package.json
+index f2c0ea07..f57e19de 100644
+--- a/packages/acp/acp/package.json
++++ b/packages/acp/acp/package.json
+@@ -55,8 +55,10 @@
+   "devDependencies": {
+     "@deepseek-ai/cordis": "workspace:~",
+     "@deepseek-ai/dsh-agent": "workspace:*",
++    "@deepseek-ai/dsh-agent-default-model": "workspace:*",
+     "@deepseek-ai/dsh-agent-loop": "workspace:*",
+     "@deepseek-ai/dsh-agent-loop-testkit": "workspace:*",
++    "@deepseek-ai/dsh-agent-preset-registry": "workspace:*",
+     "@deepseek-ai/dsh-attachment": "workspace:*",
+     "@deepseek-ai/dsh-llm": "workspace:*",
+     "@deepseek-ai/dsh-mcp-client": "workspace:*",
+@@ -64,6 +66,7 @@
+     "@deepseek-ai/dsh-session-persistence": "workspace:*",
+     "@deepseek-ai/dsh-session-persistence-jsonl": "workspace:*",
+     "@deepseek-ai/dsh-session-projection": "workspace:*",
++    "@deepseek-ai/dsh-session-query": "workspace:*",
+     "@deepseek-ai/dsh-subagent": "workspace:*",
+     "@deepseek-ai/dsh-token-meter": "workspace:*",
+     "@deepseek-ai/dsh-tool-testkit": "workspace:*",
+diff --git a/packages/acp/acp/src/index.ts b/packages/acp/acp/src/index.ts
+index 792ec6a4..7ecfe065 100644
+--- a/packages/acp/acp/src/index.ts
++++ b/packages/acp/acp/src/index.ts
+@@ -16,6 +16,8 @@ import { realpath } from 'node:fs/promises'
+ import { isAbsolute, resolve } from 'node:path'
+ import { Readable, Writable } from 'node:stream'
+ import Schema from '@deepseek-ai/schemastery'
++import type { AgentOptions } from '@deepseek-ai/dsh-agent'
++import type {} from '@deepseek-ai/dsh-agent-default-model'
+ import { brandString } from '@deepseek-ai/dsh-brand'
+ import { errorChain } from '@deepseek-ai/dsh-llm'
+ import {
+@@ -47,12 +49,14 @@ import {
+ } from '@agentclientprotocol/sdk'
+ import type { SessionId } from '@deepseek-ai/dsh-session'
+ import type {} from '@deepseek-ai/dsh-session-persistence'
++import type {} from '@deepseek-ai/dsh-session-query'
+ // Side-effect type import: declaration-merges the approval waterfall answered below.
+ import type {} from '@deepseek-ai/dsh-user-approval'
+ import { supportsAcpImagePrompts } from './content.ts'
+ import { AcpMcpConfigError } from './mcp.ts'
+ import { AcpModelConfigError } from './model-control.ts'
+ import { AcpSession } from './session.ts'
++import { sessionTimeline } from './session-timeline.ts'
+ 
+ const DEFAULT_SESSION_LIST_PAGE_SIZE = 100
+ 
+@@ -70,6 +74,15 @@ function internalError(detail: string): RequestError {
+   return RequestError.internalError(undefined, detail)
+ }
+ 
++function parseSessionText(params: unknown): { sessionId: SessionId; text: string } {
++  const input = params as { sessionId?: unknown; text?: unknown } | null
++  if (typeof input?.sessionId !== 'string' || typeof input.text !== 'string'
++    || !input.text.trim() || input.text.length > 32_000) {
++    throw invalidParams('sessionId and non-empty text (up to 32000 characters) are required')
++  }
++  return { sessionId: brandString<SessionId>(input.sessionId), text: input.text }
++}
++
+ /** Plugin config: the provider/model selection used for each ACP-created agent. */
+ export interface AcpConfig {
+   /** Provider route for created agents. */
+@@ -98,6 +111,7 @@ export function apply(ctx: Context, config: AcpConfig): void {
+   // injected service during apply rather than reading it lazily in a callback.
+   const persistence = ctx.sessionPersistence
+   const logger = ctx.logger
++  const route = agentOptions(config, ctx.get('agentDefaultModel'))
+   const sessionListPageSize = resolveSessionListPageSize(config.sessionListPageSize)
+   const sessions = new Map<SessionId, AcpSession>()
+   const activating = new Set<SessionId>()
+@@ -116,7 +130,10 @@ export function apply(ctx: Context, config: AcpConfig): void {
+ 
+   const requireSession = (sessionId: SessionId): AcpSession => {
+     const record = sessions.get(sessionId)
+-    if (record === undefined) throw invalidParams(`unknown session: ${sessionId}`)
++    if (record === undefined || ctx.agents.get(sessionId) !== record.agent) {
++      sessions.delete(sessionId)
++      throw invalidParams(`unknown session: ${sessionId}`)
++    }
+     return record
+   }
+ 
+@@ -179,7 +196,7 @@ export function apply(ctx: Context, config: AcpConfig): void {
+     async initialize(_params: InitializeRequest): Promise<InitializeResponse> {
+       // Single-version agent: the spec's "same version if supported, else
+       // the latest supported" both resolve to this server's one version.
+-      imagePromptEnabled = await supportsAcpImagePrompts(ctx, config.provider, config.model)
++      imagePromptEnabled = await supportsAcpImagePrompts(ctx, route.provider, route.model)
+       return {
+         protocolVersion: PROTOCOL_VERSION,
+         agentInfo: { name: 'deepseek-harness-acp', version: '0.0.1' },
+@@ -210,7 +227,7 @@ export function apply(ctx: Context, config: AcpConfig): void {
+           sessionId,
+           cwd: params.cwd,
+           mcpServers: params.mcpServers,
+-          agentOptions: agentOptions(config),
++          agentOptions: route,
+           signal,
+           notify,
+         })
+@@ -242,7 +259,7 @@ export function apply(ctx: Context, config: AcpConfig): void {
+       assertOpen()
+       validateWorkspaceParams(params)
+       const sessionId = brandString<SessionId>(params.sessionId)
+-      if (sessions.has(sessionId) || activating.has(sessionId) || ctx.sessions.get(sessionId) !== undefined) {
++      if (activating.has(sessionId)) {
+         throw invalidParams(`session is already active: ${sessionId}`)
+       }
+       activating.add(sessionId)
+@@ -254,18 +271,25 @@ export function apply(ctx: Context, config: AcpConfig): void {
+         if (!await sameDirectory(persisted.cwd, params.cwd)) {
+           throw invalidParams(`session cwd does not match: ${params.cwd}`)
+         }
++        const previous = sessions.get(sessionId)
++        if (previous !== undefined && ctx.agents.get(sessionId) === previous.agent) {
++          return { configOptions: await previous.configOptions(signal) }
++        }
+         let record: AcpSession
+         try {
+           record = await AcpSession.resume(ctx, {
+             sessionId,
+             cwd: params.cwd,
+             mcpServers: params.mcpServers ?? [],
+-            agentOptions: agentOptions(config),
++            agentOptions: route,
+             signal,
+             notify,
+           })
+         } catch (error: unknown) {
+           if (error instanceof AcpMcpConfigError) throw invalidParams(error.message)
++          if (error instanceof Error && error.name === 'SessionAlreadyOwnedError') {
++            throw invalidParams('session is active in another DSH Host; use the Host that owns it')
++          }
+           throw error
+         }
+         /* v8 ignore start -- the persisted header was checked before resume; the factory restores that exact header. */
+@@ -304,9 +328,7 @@ export function apply(ctx: Context, config: AcpConfig): void {
+       const listed = await persistence.list({ signal })
+       const filtered = await Promise.all(listed.map(async ({ header }) => {
+         if (
+-          sessions.has(header.id)
+-            || activating.has(header.id)
+-            || ctx.sessions.get(header.id) !== undefined
++          activating.has(header.id)
+             || header.origin === 'subagent'
+             || header.cwd === undefined
+             || !isAbsolute(header.cwd)
+@@ -387,6 +409,50 @@ export function apply(ctx: Context, config: AcpConfig): void {
+     .onRequest(methods.agent.session.close, ({ params }) => implementation.closeSession(params))
+     .onRequest(methods.agent.session.setConfigOption, ({ params, signal }) => implementation.setSessionConfigOption(params, signal))
+     .onRequest(methods.agent.session.prompt, ({ params, signal }) => implementation.prompt(params, signal))
++    .onRequest('_dsh/session/describe', (params: unknown) => {
++      const value = (params as { sessionId?: unknown } | null)?.sessionId
++      if (typeof value !== 'string' || !value) throw invalidParams('sessionId is required')
++      return brandString<SessionId>(value)
++    }, async ({ params: sessionId, signal }) => {
++      assertOpen()
++      const agent = ctx.agents.get(sessionId)
++      const header = agent?.session.header ?? (await persistence.stat(sessionId, { signal }))?.header
++      if (header === undefined || header.origin === 'subagent' || header.cwd === undefined) {
++        throw invalidParams(`session is not resumable: ${sessionId}`)
++      }
++      return { cwd: header.cwd, status: agent?.status ?? 'inactive' }
++    })
++    .onRequest('_dsh/session/updates', (params: unknown) => {
++      const input = params as { sessionId?: string; after?: number; limit?: number } | null
++      if (typeof input?.sessionId !== 'string' || !input.sessionId || typeof input.after !== 'number'
++        || !Number.isSafeInteger(input.after) || input.after < 0 || typeof input.limit !== 'number'
++        || !Number.isInteger(input.limit) || input.limit < 1 || input.limit > 100) {
++        throw invalidParams('sessionId, a non-negative cursor, and a limit from 1 to 100 are required')
++      }
++      return { sessionId: brandString<SessionId>(input.sessionId), after: input.after, limit: input.limit }
++    }, async ({ params: { sessionId, after, limit }, signal }) => {
++      assertOpen()
++      const query = ctx.get('sessionQuery')
++      if (query !== undefined && ctx.sessions.get(sessionId) !== undefined) {
++        using observed = await query.observeSession(sessionId, { signal, projectionMode: 'none' })
++        if (observed.source === 'live') {
++          return { ...sessionTimeline(sessionId, observed.events, after, limit),
++            status: ctx.agents.get(sessionId)?.status ?? 'inactive' }
++        }
++      }
++      // Read handles observe committed events even while another Host owns the writer.
++      await using handle = await persistence.open(sessionId, 'read', { signal })
++      const { events } = await handle.read(undefined, undefined, { signal })
++      return { ...sessionTimeline(sessionId, events, after, limit), status: 'inactive' }
++    })
++    .onRequest('_dsh/session/steer', parseSessionText, ({ params }) => {
++      assertOpen()
++      return requireSession(params.sessionId).steer(params.text)
++    })
++    .onRequest('_dsh/session/inject', parseSessionText, ({ params }) => {
++      assertOpen()
++      return requireSession(params.sessionId).inject(params.text)
++    })
+     .onNotification(methods.agent.session.cancel, ({ params }) => implementation.cancel(params))
+   const connection = app.connect(stream)
+   const conn: AgentContext = connection.client
+@@ -438,10 +504,18 @@ export function apply(ctx: Context, config: AcpConfig): void {
+ 
+ /**
+  * Build per-agent options from plugin config without assigning absent optional fields.
+- * @param config - ACP provider/model configuration.
+- * @returns the configured fields only.
++ * @param config - explicit ACP provider/model configuration, when present.
++ * @param defaults - shared Host defaults for ACP attached to Web.
++ * @returns live defaults when no explicit ACP route is configured.
+  */
+-function agentOptions(config: AcpConfig): { provider?: string; model?: string } {
++function agentOptions(config: AcpConfig, defaults: Context['agentDefaultModel'] | undefined): AgentOptions {
++  if (config.provider === undefined && config.model === undefined && defaults !== undefined) {
++    return {
++      get provider() { return defaults.currentSelection().provider },
++      get model() { return defaults.currentSelection().model },
++      get reasoningEffort() { return defaults.currentSelection().reasoningEffort },
++    }
++  }
+   return {
+     ...config.provider !== undefined ? { provider: config.provider } : {},
+     ...config.model !== undefined ? { model: config.model } : {},
+diff --git a/packages/acp/acp/src/session-timeline.ts b/packages/acp/acp/src/session-timeline.ts
+new file mode 100644
+index 00000000..6d1205c8
+--- /dev/null
++++ b/packages/acp/acp/src/session-timeline.ts
+@@ -0,0 +1,77 @@
++/** A bounded, passive view of one DSH session's committed progress. */
++
++import { Buffer } from 'node:buffer'
++import type { SessionEvent } from '@deepseek-ai/dsh-session'
++import { toolCallUpdate } from './updates.ts'
++
++const CURSOR_BASE = 1_000_000_000_000
++const INITIAL_WINDOW = 1_200
++const PAGE_BYTES = 248_000
++
++function project(event: SessionEvent): { type: string; data: unknown } | undefined {
++  switch (event.type) {
++    case 'turn/start':
++      return { type: event.type, data: { turn: event.data.turn } }
++    case 'turn/end': {
++      const reason = event.data.reason
++      return { type: event.type, data: { turn: event.data.turn, reason: reason.kind,
++        ...(reason.kind === 'error' ? { error: { code: reason.error.code, message: reason.error.message } } : {}) } }
++    }
++    case 'assistant/message': {
++      const text = event.data.message.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n')
++      if (!text) return undefined
++      return { type: 'session/update', data: { sessionUpdate: 'agent_message_chunk',
++        messageId: event.data.message.id, content: { type: 'text', text } } }
++    }
++    case 'tool/call':
++      return { type: 'session/update', data: toolCallUpdate(event) }
++    case 'tool/result': {
++      const message = event.data.message
++      const text = message.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n').slice(0, 8_000)
++      return { type: 'session/update', data: { sessionUpdate: 'tool_call_update', toolCallId: message.toolCallId,
++        status: message.isError === true ? 'failed' : 'completed',
++        content: text ? [{ type: 'content', content: { type: 'text', text } }] : [] } }
++    }
++    default:
++      return undefined
++  }
++}
++
++/**
++ * Page committed progress using a cursor derived from this Session's log position.
++ * @param sessionId - identity to attach to returned events.
++ * @param log - immutable, zero-based snapshot of committed session events.
++ * @param after - previous returned cursor, or 0 for the recent window.
++ * @param limit - maximum progress events to emit.
++ * @returns a bounded page and the cursor to pass to the next read.
++ */
++export function sessionTimeline(sessionId: string, log: readonly SessionEvent[], after: number, limit: number) {
++  const reset = after > 0 && (after < CURSOR_BASE || after > CURSOR_BASE + log.length)
++  let first = after - CURSOR_BASE
++  if (after === 0 || reset) {
++    const floor = Math.max(0, log.length - INITIAL_WINDOW)
++    let matching = 0
++    first = log.length
++    while (first > floor && matching < limit) {
++      if (project(log[--first]!) !== undefined) matching++
++    }
++  }
++  const events = []
++  let bytes = 0
++  let offset = first
++  for (; offset < log.length; offset++) {
++    const update = project(log[offset]!)
++    if (update === undefined) continue
++    let row = { seq: CURSOR_BASE + offset + 1, session_id: sessionId, ...update }
++    let size = Buffer.byteLength(JSON.stringify(row)) + 1
++    if (size > PAGE_BYTES) {
++      row = { ...row, data: { omitted: 'Session event exceeded the response size limit' } }
++      size = Buffer.byteLength(JSON.stringify(row)) + 1
++    }
++    if (events.length === limit || bytes + size > PAGE_BYTES) break
++    events.push(row)
++    bytes += size
++  }
++  return { events, next_after: CURSOR_BASE + offset, has_more: offset < log.length,
++    events_evicted: (after === 0 || reset) && first > 0, cursor_reset: reset }
++}
+diff --git a/packages/acp/acp/src/session.ts b/packages/acp/acp/src/session.ts
+index e1abf0b2..8bb0c2ee 100644
+--- a/packages/acp/acp/src/session.ts
++++ b/packages/acp/acp/src/session.ts
+@@ -10,8 +10,9 @@ import {
+   type SessionNotification,
+   type StopReason,
+ } from '@agentclientprotocol/sdk'
+-import type { Agent, AgentHandle, AgentOptions, AgentStatus } from '@deepseek-ai/dsh-agent'
++import type { Agent, AgentHandle, AgentOptions, AgentSetupCommit, AgentStatus } from '@deepseek-ai/dsh-agent'
+ import { installModelSelection } from '@deepseek-ai/dsh-agent'
++import type { AgentPresetRegistry } from '@deepseek-ai/dsh-agent-preset-registry'
+ import { createUserMessage, errorChain, type UserMessage } from '@deepseek-ai/dsh-llm'
+ import { type Session, type SessionEvent, type SessionId, type TurnEndReason } from '@deepseek-ai/dsh-session'
+ import { AcpContentError, admitAcpPrompt } from './content.ts'
+@@ -74,14 +75,37 @@ function internalError(detail: string): RequestError {
+   return RequestError.internalError(undefined, detail)
+ }
+ 
+-/**
+- * Install switch notices and mount the requested MCP clients in the unpublished Agent scope.
+- * @param agentCtx - unpublished Agent scope.
+- * @param options - workspace and MCP servers requested for the session.
+- */
+-async function composeAgent(agentCtx: Context, options: AcpSessionBuildOptions): Promise<void> {
++const ACP_AGENT_PRESET = 'standard'
++
++function rememberPreset(presets: AgentPresetRegistry, agent: Agent): void {
++  if (presets.presetForSession(agent.session) !== ACP_AGENT_PRESET) {
++    agent.session.append('agent-preset/selected', { agentPreset: ACP_AGENT_PRESET })
++  }
++}
++
++/** Compose the full native tool set and any explicitly requested MCP mounts before publication. */
++async function composeAgent(agentCtx: Context, agent: Agent, options: AcpSessionBuildOptions): Promise<AgentSetupCommit | void> {
+   installModelSelection(agentCtx)
++  const presets = agentCtx.get('agentPresets')
++  if (presets !== undefined) await presets.mount(agentCtx, ACP_AGENT_PRESET)
+   await mountAcpMcpServers(agentCtx, options.mcpServers, options.cwd)
++  if (presets !== undefined) return { commit: () => rememberPreset(presets, agent) }
++}
++
++/** Reuse the live Web Agent. Its in-flight turn keeps its tool set until it settles. */
++async function prepareSharedAgent(ctx: Context, agent: Agent, signal: AbortSignal): Promise<void> {
++  const presets = ctx.get('agentPresets')
++  if (presets === undefined || presets.composedPreset(agent.ctx) === ACP_AGENT_PRESET) return
++  await agent.whenIdle()
++  signal.throwIfAborted()
++  if (ctx.agents.get(agent.id) !== agent) throw invalidParams('session was released during activation; retry the resume')
++  await agent.runMaintenance(async maintenanceSignal => {
++    maintenanceSignal.throwIfAborted()
++    if (presets.composedPreset(agent.ctx) !== ACP_AGENT_PRESET) {
++      await presets.recompose(agent.ctx, ACP_AGENT_PRESET)
++      rememberPreset(presets, agent)
++    }
++  })
+ }
+ 
+ /**
+@@ -101,6 +125,7 @@ export class AcpSession {
+     private readonly ctx: Context,
+     handle: AgentHandle,
+     private readonly notify: (notification: SessionNotification) => Promise<void>,
++    private readonly shared = handle.borrowed ?? false,
+   ) {
+     this.agent = handle.agent
+     this.modelControl = new AcpModelControl(ctx.llm, handle.agent.model)
+@@ -121,7 +146,7 @@ export class AcpSession {
+       meta: { cwd: options.cwd },
+       agentOptions: options.agentOptions,
+       signal: options.signal,
+-      setup: agentCtx => composeAgent(agentCtx, options),
++      setup: (agentCtx, agent) => composeAgent(agentCtx, agent, options),
+     })
+     return new AcpSession(ctx, handle, options.notify)
+   }
+@@ -135,15 +160,49 @@ export class AcpSession {
+    * @returns the restored per-session module.
+    */
+   static async resume(ctx: Context, options: ResumeAcpSessionOptions): Promise<AcpSession> {
++    const existing = ctx.agents.get(options.sessionId)
++    if (existing !== undefined) {
++      if (options.mcpServers.length) {
++        throw invalidParams('MCP mounts cannot be replaced on a live Web session')
++      }
++      await prepareSharedAgent(ctx, existing, options.signal)
++      return new AcpSession(ctx, { agent: existing, dispose: async () => {} }, options.notify, true)
++    }
+     const handle = await ctx.agents.resume({
+       resumeSessionId: options.sessionId,
+       agentOptions: options.agentOptions,
+       signal: options.signal,
+-      setup: agentCtx => composeAgent(agentCtx, options),
++      setup: (agentCtx, agent) => composeAgent(agentCtx, agent, options),
+     })
++    if (handle.borrowed && options.mcpServers.length) {
++      throw invalidParams('MCP mounts cannot be replaced on a live Web session')
++    }
++    if (handle.borrowed) await prepareSharedAgent(ctx, handle.agent, options.signal)
+     return new AcpSession(ctx, handle, options.notify)
+   }
+ 
++  /** Queue user input at the next model step of this live turn. */
++  steer(text: string): { messageId: string } {
++    this.assertActive()
++    if (this.ctx.agents.get(this.agent.session.id) !== this.agent || this.agent.status !== 'running') {
++      throw invalidParams('session is idle; send a normal prompt instead')
++    }
++    const message = createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
++    this.agent.steer(message)
++    return { messageId: message.id }
++  }
++
++  /** Add next-step context while preserving the driver's current wake state. */
++  inject(text: string): { messageId: string } {
++    this.assertActive()
++    if (this.ctx.agents.get(this.agent.session.id) !== this.agent) {
++      throw invalidParams('session is no longer active')
++    }
++    const message = createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
++    this.agent.inject(message)
++    return { messageId: message.id }
++  }
++
+   /**
+    * Whether this module owns an exact Agent reference.
+    * @param agent - Agent observed on a scoped runtime event.
+@@ -416,6 +475,7 @@ export class AcpSession {
+     this.closing = (async () => {
+       const failures: unknown[] = []
+       const inflight = this.inflight
++      if (this.shared && inflight === undefined) return
+       this.cancelPrompt(detail)
+       if (inflight === undefined || !inflight.messageQueued) this.agent.cancel({ kind: 'user' })
+       try {
+@@ -425,6 +485,10 @@ export class AcpSession {
+       } catch (error: unknown) {
+         failures.push(new Error('ACP session activity drain failed', { cause: error }))
+       }
++      if (this.shared) {
++        if (failures.length) throw new AggregateError(failures, 'ACP activity drain failed')
++        return
++      }
+       const subagents = this.ctx.get('subagents') as SubagentLifecycle | undefined
+       try {
+         await subagents?.drainDescendants([this.agent])
+diff --git a/packages/acp/acp/tsconfig.json b/packages/acp/acp/tsconfig.json
+index ea1239b9..e52f5899 100644
+--- a/packages/acp/acp/tsconfig.json
++++ b/packages/acp/acp/tsconfig.json
+@@ -23,6 +23,12 @@
+     {
+       "path": "../../core/agent"
+     },
++    {
++      "path": "../../core/agent-default-model"
++    },
++    {
++      "path": "../../preset/agent-preset-registry"
++    },
+     {
+       "path": "../../attachment/attachment"
+     },
+@@ -38,6 +44,9 @@
+     {
+       "path": "../../session/session-persistence"
+     },
++    {
++      "path": "../../session-query/session-query"
++    },
+     {
+       "path": "../../interaction/user-approval"
+     }
+diff --git a/packages/core/agent-loop/src/index.ts b/packages/core/agent-loop/src/index.ts
+index bda53c3b..45b0da2d 100644
+--- a/packages/core/agent-loop/src/index.ts
++++ b/packages/core/agent-loop/src/index.ts
+@@ -512,7 +512,7 @@ export class AgentLoop extends Service implements AgentFactory {
+         /* v8 ignore next -- setup failure untracks this disposer before resolving without a machine. */
+         if (machine !== undefined) {
+           try {
+-            machine.cancel({ kind: 'disposed' }, { keepInbox: !ready })
++            machine.cancel({ kind: 'disposed' }, { keepInbox: !ready || preserveInbox })
+           } catch (error: unknown) {
+             failures.push(error)
+           }
+@@ -546,6 +546,7 @@ export class AgentLoop extends Service implements AgentFactory {
+     })())
+     let unfollowScope: (() => Promise<void> | void) | undefined
+     let unfollowOwner: () => Promise<void> | void
++    let preserveInbox = false
+     const dispose = async (): Promise<void> => {
+       try {
+         await teardown()
+@@ -639,7 +640,17 @@ export class AgentLoop extends Service implements AgentFactory {
+           assertLive()
+           ready = true
+           callerSignal?.removeEventListener('abort', onCallerAbort)
+-          return { agent, dispose }
++          return {
++            agent,
++            dispose,
++            suspend: async () => {
++              if (agent.status !== 'idle' || agent.inbox.nextTurn.length) {
++                throw new Error(`agent "${id}" is busy`)
++              }
++              preserveInbox = true
++              await dispose()
++            },
++          }
+         } catch (error: unknown) {
+           // Failed initialization must not release queued input into a new turn.
+           agent.cancel({ kind: 'disposed' }, { keepInbox: true })
+diff --git a/packages/core/agent/src/index.ts b/packages/core/agent/src/index.ts
+index 374be301..58e91893 100644
+--- a/packages/core/agent/src/index.ts
++++ b/packages/core/agent/src/index.ts
+@@ -160,6 +160,8 @@ export interface ResumeAgentOptions {
+ export interface AgentHandle {
+   agent: Agent
+   dispose(): Promise<void>
++  suspend?(): Promise<void>
++  borrowed?: boolean
+ }
+ 
+ /**
+@@ -253,11 +255,32 @@ export class AgentRegistry extends Service {
+   private readonly initiatorRuns = new AsyncLocalStorage<InitiatorRun>()
+   private initiatorState: 'active' | 'closing' | 'disposed' = 'active'
+   private activeInitiatorRuns = 0
++  private readonly sharedIdleMs = Number(process.env.DSH_SHARED_IDLE_MS ?? 0)
++  private readonly sharedHandles = new Map<SessionId, AgentHandle>()
++  private readonly idleTimers = new Map<SessionId, ReturnType<typeof setTimeout>>()
++  private readonly releasing = new Map<SessionId, Promise<void>>()
++  private readonly sharedResumes = new Map<SessionId, Promise<AgentHandle>>()
+   private initiatorDrain: PromiseWithResolvers<void> | undefined
+   private initiatorDisposal: Promise<void> | undefined
+ 
+   constructor(ctx: Context) {
+     super(ctx, 'agents')
++    if (Number.isSafeInteger(this.sharedIdleMs) && this.sharedIdleMs > 0) {
++      ctx.on('agent/status', ({ agent }) => {
++        const handle = this.sharedHandles.get(agent.id)
++        if (handle?.agent === agent) this.armIdleRelease(handle)
++      })
++      ctx.on('agent/disposed', ({ agent }) => {
++        if (this.sharedHandles.get(agent.id)?.agent === agent) {
++          this.clearIdleTimer(agent.id)
++          this.sharedHandles.delete(agent.id)
++        }
++      })
++      ctx.effect(() => () => {
++        for (const timer of this.idleTimers.values()) clearTimeout(timer)
++        this.idleTimers.clear()
++      }, 'agents.sharedIdleRelease()')
++    }
+     ctx.inject(['typert'], (typeCtx) => {
+       typeCtx.typert.lookups.register('agent', {
+         parameter: 'agent',
+@@ -409,6 +432,7 @@ export class AgentRegistry extends Service {
+    */
+   async create(options: CreateAgentOptions): Promise<AgentHandle> {
+     const ownerCtx = this.ctx
++    if (options.sessionId !== undefined) await this.releasing.get(options.sessionId)
+     // Re-trace a Service-backed factory through the accessing context
+     // explicitly. This preserves AgentLoop's dependency origin while binding
+     // its effects to ownerCtx; plain factories receive ownerCtx as an explicit
+@@ -416,7 +440,8 @@ export class AgentRegistry extends Service {
+     const { target } = this.requireFactory()
+     const receiver = getTraceable(ownerCtx, target)
+     // oxlint-disable-next-line typescript/unbound-method -- Reflect.apply intentionally supplies the caller-traced receiver
+-    return Reflect.apply(target.createAgent, receiver, [ownerCtx, options])
++    const handle = await Reflect.apply(target.createAgent, receiver, [ownerCtx, options])
++    return this.trackSharedHandle(handle)
+   }
+ 
+   /**
+@@ -428,10 +453,72 @@ export class AgentRegistry extends Service {
+    */
+   async resume(options: ResumeAgentOptions): Promise<AgentHandle> {
+     const ownerCtx = this.ctx
++    const id = options.resumeSessionId
++    const closing = this.releasing.get(id)
++    if (closing !== undefined) await closing
++    const share = Number.isSafeInteger(this.sharedIdleMs) && this.sharedIdleMs > 0
++    const live = share ? this.get(id) : undefined
++    if (live !== undefined && live.session.header.origin !== 'subagent') {
++      return { agent: live, dispose: async () => {}, borrowed: true }
++    }
++    const existing = share ? this.sharedResumes.get(id) : undefined
++    if (existing !== undefined) {
++      const { agent } = await existing
++      if (agent.session.header.origin === 'subagent') throw new Error(`agent "${id}" belongs to a subagent`)
++      return { agent, dispose: async () => {}, borrowed: true }
++    }
+     const { target } = this.requireFactory()
+     const receiver = getTraceable(ownerCtx, target)
+     // oxlint-disable-next-line typescript/unbound-method -- Reflect.apply intentionally supplies the caller-traced receiver
+-    return Reflect.apply(target.resume, receiver, [ownerCtx, options])
++    const pending = Reflect.apply(target.resume, receiver, [ownerCtx, options])
++      .then(handle => this.trackSharedHandle(handle))
++    if (!share) return pending
++    this.sharedResumes.set(id, pending)
++    try {
++      return await pending
++    } finally {
++      this.sharedResumes.delete(id)
++    }
++  }
++
++  private trackSharedHandle(handle: AgentHandle): AgentHandle {
++    if (Number.isSafeInteger(this.sharedIdleMs) && this.sharedIdleMs > 0
++      && handle.agent.session.header.origin !== 'subagent') {
++      this.sharedHandles.set(handle.agent.id, handle)
++      this.armIdleRelease(handle)
++    }
++    return handle
++  }
++
++  private clearIdleTimer(id: SessionId): void {
++    const timer = this.idleTimers.get(id)
++    if (timer !== undefined) clearTimeout(timer)
++    this.idleTimers.delete(id)
++  }
++
++  private armIdleRelease(handle: AgentHandle): void {
++    const agent = handle.agent
++    const id = agent.id
++    this.clearIdleTimer(id)
++    if (agent.status !== 'idle' || this.releasing.has(id)) return
++    const timer = setTimeout(() => {
++      this.idleTimers.delete(id)
++      if (this.store.get(id)?.agent !== agent || agent.status !== 'idle') return
++      if (agent.inbox.nextTurn.length || !handle.suspend) {
++        this.armIdleRelease(handle)
++        return
++      }
++      const suspend = handle.suspend
++      // Publish the closing barrier before disposal can yield. A new resume waits for the old writer.
++      const dispose = Promise.resolve().then(() => suspend()).catch((error: unknown) => {
++        this.ctx.logger.warn(`Could not release idle session ${id}: ${String(error)}`)
++      }).finally(() => {
++        this.releasing.delete(id)
++        if (this.store.get(id)?.agent === agent) this.armIdleRelease(handle)
++      })
++      this.releasing.set(id, dispose)
++    }, this.sharedIdleMs)
++    this.idleTimers.set(id, timer)
+   }
+ 
+   /**
+@@ -578,6 +665,7 @@ export class AgentRegistry extends Service {
+    * @returns the agent, or undefined when no live agent has that id.
+    */
+   get(id: SessionId): Agent | undefined {
++    if (this.releasing.has(id)) return undefined
+     return this.store.get(id)?.agent
+   }
+ 
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 9a84d64b..870be349 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -1268,12 +1268,18 @@ importers:
+       '@deepseek-ai/dsh-agent':
+         specifier: workspace:*
+         version: link:../../core/agent
++      '@deepseek-ai/dsh-agent-default-model':
++        specifier: workspace:*
++        version: link:../../core/agent-default-model
+       '@deepseek-ai/dsh-agent-loop':
+         specifier: workspace:*
+         version: link:../../core/agent-loop
+       '@deepseek-ai/dsh-agent-loop-testkit':
+         specifier: workspace:*
+         version: link:../../test-support/agent-loop-testkit
++      '@deepseek-ai/dsh-agent-preset-registry':
++        specifier: workspace:*
++        version: link:../../preset/agent-preset-registry
+       '@deepseek-ai/dsh-attachment':
+         specifier: workspace:*
+         version: link:../../attachment/attachment
+@@ -1295,6 +1301,9 @@ importers:
+       '@deepseek-ai/dsh-session-projection':
+         specifier: workspace:*
+         version: link:../../session/session-projection
++      '@deepseek-ai/dsh-session-query':
++        specifier: workspace:*
++        version: link:../../session-query/session-query
+       '@deepseek-ai/dsh-subagent':
+         specifier: workspace:*
+         version: link:../../subagent/subagent

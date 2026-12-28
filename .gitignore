@@ -1,0 +1,26 @@
+# Local runtime and private state — never commit
+.venv/
+dsh-web-acp-socks5/
+dsh-home/
+ContextForge/.runtime/
+ContextForge/node_modules/
+ContextForge/data/
+ContextForge/workspace/
+ContextForge/settings.json
+*.pem
+*.key
+*.pfx
+*.crt
+*.cer
+*.log
+*.url
+*URL.txt
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+*.dpapi
+.env
+.env.*
+__pycache__/
+*.pyc
+*.tsbuildinfo

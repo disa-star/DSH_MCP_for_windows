@@ -1,0 +1,6 @@
+- insert:
+    - id: acp
+      name: '@deepseek-ai/dsh-acp'
+      inject: [agentPresets, sessionQuery, agentDefaultModel]
+    - id: local-web-session-refresh
+      name: dsh-local-web-session-refresh
