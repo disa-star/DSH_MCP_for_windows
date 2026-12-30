@@ -1,7 +1,7 @@
 """Install the local DSH/ContextForge stack into this checkout.
 
 This script does not copy a production tree. It fetches the pinned upstream
-DSH tag, applies the two published patches, installs pinned dependencies,
+DSH tag, applies every published patch in filename order, installs pinned dependencies,
 builds the DSH CLI, and prepares a fresh DSH_HOME. Existing settings.json is
 never overwritten.
 """

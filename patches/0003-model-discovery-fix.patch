@@ -1,0 +1,233 @@
+diff --git a/packages/llm/llm-pi-ai/src/discovery.ts b/packages/llm/llm-pi-ai/src/discovery.ts
+index 2309b8b8..bb21fbca 100644
+--- a/packages/llm/llm-pi-ai/src/discovery.ts
++++ b/packages/llm/llm-pi-ai/src/discovery.ts
+@@ -286,6 +286,10 @@ function usableProbeKey(raw: string): string {
+ 
+ /** Host-owned profile inputs that a configuration draft deliberately omits. */
+ export interface StoredModelDiscoveryProfile {
++  /** The named provider's saved endpoint, when the draft carries none. */
++  readonly baseURL?: string
++  /** The named provider's saved wire protocol, when the draft names none. */
++  readonly api?: string
+   /** The named provider's SOCKS5 endpoint, if configured. */
+   readonly socks5Proxy?: string
+   /** Deployment headers configured on the named route. */
+@@ -297,9 +301,9 @@ export interface StoredModelDiscoveryProfile {
+ /**
+  * Interrogate one draft provider endpoint for the models it advertises.
+  * @param request - the endpoint, protocol, and one-shot credential to use.
+- * @param storedProfile - Host-owned headers and lazy credential resolution for
+- *   the named route. It is read only on the path that reaches the network; the
+- *   credential is resolved only when the draft carries none.
++ * @param storedProfile - Host-owned endpoint, protocol, headers, SOCKS5 route,
++ *   and lazy credential resolution for the named route. It is read once per
++ *   call; the credential is resolved only when the draft carries none.
+  * @returns the advertised models in endpoint order.
+  * @throws LlmError when the protocol has no readable listing, the endpoint
+  *   refuses or fails the request, or the reply is not a model listing.
+@@ -311,6 +315,14 @@ export async function discoverModels(
+   // A supplied draft proxy is validated even when a catalog answer needs no
+   // network, so a malformed explicit choice never silently falls back.
+   if (request.socks5Proxy !== undefined) parseSocks5ProxyUrl(request.socks5Proxy)
++  // Host-owned inputs fill the fields an editing surface deliberately leaves
++  // out when it addresses a saved route. Resolve the endpoint and protocol
++  // before the catalog decision and the URL check, so a route the catalog does
++  // not ship can answer from its saved endpoint with only its provider named;
++  // explicit draft values win field by field.
++  const stored = storedProfile?.()
++  const baseURL = request.baseURL ?? stored?.baseURL
++  const api = request.api ?? stored?.api ?? 'openai-completions'
+   // A catalog route already has its answer, and a better one: the installed
+   // entries carry context windows and output caps no listing endpoint reports.
+   if (request.provider !== undefined) {
+@@ -325,7 +337,7 @@ export async function discoverModels(
+       }))
+     }
+   }
+-  if (request.baseURL === undefined || request.baseURL.length === 0) {
++  if (baseURL === undefined || baseURL.length === 0) {
+     throw new LlmError(
+       `pi-ai ships no catalog for provider "${request.provider ?? ''}", so its models can only come from its`
+       + " endpoint; set a baseURL, or enter this provider's models by hand",
+@@ -338,20 +350,18 @@ export async function discoverModels(
+   // the action from the case it exists for. The cost is a misdirected message
+   // when the endpoint speaks something else (an Anthropic gateway answers 401,
+   // which reads as a credential problem), and hand-entry remains the way out.
+-  const api = request.api ?? 'openai-completions'
+   if (!MODEL_HTTP_PROTOCOLS.has(api)) {
+     throw new LlmError(
+       `pi-ai protocol "${api}" has no model listing this build can read; enter this provider's models by hand`,
+       'DISCOVERY_UNSUPPORTED',
+     )
+   }
+-  const url = listingUrl(request.baseURL, api)
++  const url = listingUrl(baseURL, api)
+   // A key typed into the form wins: it may replace the stored key that is
+-  // failing. The stored profile is asked past the catalog and protocol checks,
+-  // and its credential resolver remains lazy so a typed key cannot fail over a
+-  // stored credential it supersedes. A route may still authenticate through a
+-  // deployment-owned Authorization header when neither key exists.
+-  const stored = storedProfile?.()
++  // failing. The stored credential resolver remains lazy past the catalog and
++  // protocol checks, so a typed key cannot fail over a stored credential it
++  // supersedes. A route may still authenticate through a deployment-owned
++  // Authorization header when neither key exists.
+   const supplied = request.apiKey ?? await stored?.resolveApiKey()
+   const apiKey = supplied === undefined ? undefined : usableProbeKey(supplied)
+   // A supplied draft proxy wins over the stored route; omission keeps the stored
+diff --git a/packages/llm/llm-pi-ai/src/index.ts b/packages/llm/llm-pi-ai/src/index.ts
+index 2a1d3f47..07718f0d 100644
+--- a/packages/llm/llm-pi-ai/src/index.ts
++++ b/packages/llm/llm-pi-ai/src/index.ts
+@@ -292,6 +292,8 @@ export function apply(ctx: Context, config: Config): void {
+     const profile = profiles().get(provider)
+     if (profile === undefined) return undefined
+     return {
++      ...profile.baseURL === undefined ? {} : { baseURL: profile.baseURL },
++      ...profile.api === undefined ? {} : { api: profile.api },
+       headers: profile.headers,
+       ...profile.socks5Proxy === undefined ? {} : { socks5Proxy: profile.socks5Proxy },
+       resolveApiKey: () => resolveApiKey(provider, profile),
+diff --git a/packages/llm/llm-pi-ai/tests/discovery.spec.ts b/packages/llm/llm-pi-ai/tests/discovery.spec.ts
+index 188f07f4..123430b5 100644
+--- a/packages/llm/llm-pi-ai/tests/discovery.spec.ts
++++ b/packages/llm/llm-pi-ai/tests/discovery.spec.ts
+@@ -101,6 +101,21 @@ describe('catalog-route model discovery', () => {
+     await expect(ctx.llm.discoverModels('llm-pi-ai', { provider: 'deepseek' })).resolves.not.toHaveLength(0)
+   })
+ 
++  it('answers a catalog route from the catalog even when its profile stores an endpoint and protocol', async () => {
++    const server = await listingServer({ body: JSON.stringify({ data: [{ id: 'from-the-endpoint' }] }) })
++    const ctx = new Context()
++    await ctx.plugin(LlmRuntime)
++    await ctx.plugin(LlmPiAi, {
++      providers: { deepseek: { baseURL: server.url, api: 'openai-completions' } },
++    })
++
++    const models = await ctx.llm.discoverModels('llm-pi-ai', { provider: 'deepseek' })
++
++    expect(models.map(model => model.id).sort())
++      .toEqual(getBuiltinModels('deepseek').map(model => model.id).sort())
++    expect(server.paths).toEqual([])
++  })
++
+   it('says where a route the catalog does not describe must get its models', async () => {
+     const ctx = await harness()
+     await expect(ctx.llm.discoverModels('llm-pi-ai', { provider: 'acme-gateway' }))
+diff --git a/packages/llm/llm-pi-ai/tests/draft-socks5-discovery.spec.ts b/packages/llm/llm-pi-ai/tests/draft-socks5-discovery.spec.ts
+index 4f57c7aa..faa61468 100644
+--- a/packages/llm/llm-pi-ai/tests/draft-socks5-discovery.spec.ts
++++ b/packages/llm/llm-pi-ai/tests/draft-socks5-discovery.spec.ts
+@@ -1,7 +1,10 @@
+-import { createServer, type Server } from 'node:http'
++import { createServer, type IncomingMessage, type Server } from 'node:http'
+ import { connect, createServer as createNetServer, type Server as NetServer } from 'node:net'
+ import type { AddressInfo } from 'node:net'
+ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
++import { Context } from '@deepseek-ai/cordis'
++import LlmRuntime from '@deepseek-ai/dsh-llm'
++import * as LlmPiAi from '@deepseek-ai/dsh-llm-pi-ai'
+ import { installProxyFromEnvironment } from '@deepseek-ai/dsh-http-proxy'
+ import { discoverModels } from '../src/discovery.ts'
+ 
+@@ -11,11 +14,13 @@ let proxyHits = 0
+ let directHits = 0
+ let modelURL: string
+ let proxyURL: string
++const modelRequests: { path: string; headers: IncomingMessage['headers'] }[] = []
+ 
+ beforeAll(async () => {
+   model = createServer((request, response) => {
+     directHits++
+-    if (request.url === '/v1/models') {
++    modelRequests.push({ path: request.url ?? '', headers: request.headers })
++    if (request.url === '/v1/models' || request.url === '/v1/models?limit=1000') {
+       response.writeHead(200, { 'content-type': 'application/json' })
+       response.end('{"data":[{"id":"draft-model"}]}')
+     } else {
+@@ -163,4 +168,84 @@ describe('draft SOCKS5 discovery', () => {
+       await dispose()
+     }
+   })
++
++  it('uses a saved route endpoint, protocol, proxy, and credential when the draft names only the provider', async () => {
++    const ctx = new Context()
++    await ctx.plugin(LlmRuntime)
++    process.env['STORED_ROUTE_DISCOVERY_KEY'] = 'stored-key'
++    try {
++      await ctx.plugin(LlmPiAi, {
++        providers: {
++          'stored-route': {
++            apiKeyEnv: 'STORED_ROUTE_DISCOVERY_KEY',
++            api: 'anthropic-messages',
++            baseURL: `${modelURL}/v1`,
++            socks5Proxy: proxyURL,
++            models: [{ id: 'stored-model' }],
++          },
++        },
++      })
++      const dispose = await withScopedGlobal()
++      const proxyStart = proxyHits
++      const requestStart = modelRequests.length
++      try {
++        const models = await ctx.llm.discoverModels('llm-pi-ai', { provider: 'stored-route' })
++        expect(models).toEqual([{ id: 'draft-model', name: 'draft-model' }])
++        expect(proxyHits).toBeGreaterThan(proxyStart)
++        const requests = modelRequests.slice(requestStart)
++        expect(requests.map(entry => entry.path)).toEqual(['/v1/models?limit=1000'])
++        expect(requests.map(entry => entry.headers['x-api-key'])).toEqual(['stored-key'])
++        expect(requests.map(entry => entry.headers.authorization)).toEqual([undefined])
++      } finally {
++        await dispose()
++      }
++    } finally {
++      Reflect.deleteProperty(process.env, 'STORED_ROUTE_DISCOVERY_KEY')
++    }
++  })
++
++  it('prefers explicit draft endpoint and protocol fields over saved ones, filling omitted fields from the route', async () => {
++    const storedWithDeadEndpoint = () => ({
++      baseURL: 'http://127.0.0.1:9/v1',
++      api: 'anthropic-messages',
++      headers: undefined,
++      resolveApiKey: async () => 'stored-key',
++    })
++    const storedAtModel = () => ({
++      baseURL: `${modelURL}/v1`,
++      api: 'anthropic-messages',
++      headers: undefined,
++      resolveApiKey: async () => 'stored-key',
++    })
++    const requestStart = modelRequests.length
++
++    // Explicit endpoint, protocol, and key: all three win over the saved route.
++    await expect(discoverModels({
++      provider: 'stored-route',
++      baseURL: `${modelURL}/v1`,
++      api: 'openai-completions',
++      apiKey: 'typed-key',
++    }, storedWithDeadEndpoint)).resolves.toEqual([{ id: 'draft-model', name: 'draft-model' }])
++    // Explicit endpoint alone: the saved protocol and credential still fill in.
++    await expect(discoverModels({
++      provider: 'stored-route',
++      baseURL: `${modelURL}/v1`,
++    }, storedWithDeadEndpoint)).resolves.toEqual([{ id: 'draft-model', name: 'draft-model' }])
++    // Explicit protocol alone: the saved endpoint still carries the request.
++    await expect(discoverModels({
++      provider: 'stored-route',
++      api: 'openai-completions',
++    }, storedAtModel)).resolves.toEqual([{ id: 'draft-model', name: 'draft-model' }])
++
++    const requests = modelRequests.slice(requestStart)
++    expect(requests.map(entry => entry.path)).toEqual([
++      '/v1/models',
++      '/v1/models?limit=1000',
++      '/v1/models',
++    ])
++    expect(requests.map(entry => entry.headers.authorization))
++      .toEqual(['Bearer typed-key', undefined, 'Bearer stored-key'])
++    expect(requests.map(entry => entry.headers['x-api-key']))
++      .toEqual([undefined, 'stored-key', undefined])
++  })
+ })
